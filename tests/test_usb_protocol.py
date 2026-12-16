@@ -1,0 +1,327 @@
+"""Unit tests for Mooer GE200 V2.0.3 USB HID wire protocol framing, CRC16, and chunking."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from fastapi.testclient import TestClient
+
+from ai_mooer.device_adapter import FileDeviceAdapter, UsbHidDeviceAdapter
+from ai_mooer.mo_codec import MO_PAYLOAD_OFFSET, default_preset_dict, encode_mo
+from ai_mooer.server import create_app
+from ai_mooer.usb_protocol import (
+    CMD_ACTIVE_SLOT,
+    CMD_BLOCK_AMP,
+    CMD_CURRENT_PRESET,
+    CMD_FULL_PRESET_PUSH,
+    CMD_IR_NAMES,
+    CMD_PRESET_SYNC,
+    CMD_PRESET_VOL,
+    HID_REPORT_SIZE,
+    Ge200Frame,
+    StreamFrameParser,
+    apply_rx_block_update,
+    chunk_hid_reports,
+    cmd_init_sync,
+    cmd_push_full_preset,
+    cmd_request_state,
+    cmd_save_preset_to_slot,
+    cmd_select_preset,
+    cmd_set_block_live,
+    cmd_set_ctrl_live,
+    cmd_set_module_onoff,
+    cmd_set_preset_vol,
+    crc16_ge200,
+    decode_rx_ir_names,
+    decode_rx_preset_512,
+    decode_rx_preset_dump,
+    encode_frame,
+    parse_handshake_reply,
+)
+
+
+def test_init_sync_frame_matches_mooer_studio_binary_exact():
+    # Verified literal bytes extracted from Mooer Strdio GE200 For Mac V2.0.3 @ 0x1000463b0
+    expected = bytes.fromhex("aa 55 03 00 84 00 00 f6 b7")
+    assert cmd_init_sync() == expected
+    assert crc16_ge200(bytes([0x03, 0x00, 0x84, 0x00, 0x00])) == 0xF6B7
+
+
+def test_hid_chunking_and_stream_reassembly_512b_preset():
+    preset = default_preset_dict("LIVE TEST")
+    preset["preset_vol"] = 82
+    preset["blocks"]["amp"] = {"model": 7, "enabled": True, "params": [74, 55, 62, 68, 60, 72]}
+    preset["delay_time_a"] = 420
+
+    frame = cmd_push_full_preset(preset)
+    # 513-byte payload + 6 bytes header/crc = 519 bytes
+    assert len(frame) == 519
+
+    # Chunk into 64-byte HID reports (with leading Report ID 0x00 for hidapi -> 65 bytes each)
+    reports_with_id = chunk_hid_reports(frame, include_report_id=True)
+    assert len(reports_with_id) == 9  # ceil(519 / 63) = 9
+    assert all(len(r) == HID_REPORT_SIZE + 1 and r[0] == 0x00 for r in reports_with_id)
+
+    # Strip Report ID (simulating GE200 RX echoing 64-byte reports) and reassemble
+    parser = StreamFrameParser()
+    received = []
+    # Prepend garbage noise before frame to test resync
+    received.extend(parser.feed_stream(b"\x00\x11\xaa\x00"))
+    for rep in reports_with_id:
+        received.extend(parser.feed_hid_report(rep[1:]))
+
+    assert len(received) == 1
+    assert received[0].opcode == CMD_FULL_PRESET_PUSH
+    assert len(received[0].payload) == 512
+
+    # Decode 512-byte preset payload just like RX 0x86
+    decoded = decode_rx_preset_512(received[0].payload)
+    assert decoded["name"] == "LIVE TEST"
+    assert decoded["preset_vol"] == 82
+    assert decoded["blocks"]["amp"]["model"] == 7
+    assert decoded["blocks"]["amp"]["params"] == [74, 55, 62, 68, 60, 72]
+    assert decoded["delay_time_a"] == 420
+
+
+def test_all_live_block_and_control_commands():
+    preset = default_preset_dict("SHRED")
+    expected_payload_lens = {
+        "fx": 13,
+        "ds": 11,
+        "amp": 17,
+        "cab": 13,
+        "ns": 11,
+        "eq": 23,
+        "mod": 15,
+        "delay": 17,
+        "reverb": 13,
+    }
+    parser = StreamFrameParser()
+    for bk, plen in expected_payload_lens.items():
+        frame = cmd_set_block_live(preset, bk)
+        assert len(frame) == plen + 6
+        parsed = parser.feed_stream(frame)
+        assert len(parsed) == 1
+        assert len(parsed[0].raw_payload) == plen
+
+    assert len(cmd_request_state()) == 1 + 6
+    assert len(cmd_select_preset(152)) == 2 + 6
+    assert cmd_select_preset(152)[5] == 151  # 0-based on wire
+    assert len(cmd_set_preset_vol(77)) == 2 + 6
+    assert len(cmd_set_module_onoff("amp", True)) == 3 + 6
+    assert len(cmd_set_ctrl_live(preset)) == 11 + 6
+    save_frame = cmd_save_preset_to_slot(152, "GILMOUR")
+    assert len(save_frame) == 18 + 6
+    assert save_frame[5] == 151
+
+
+def test_decode_rx_ir_names_and_handshake_banner():
+    raw_ir = bytearray(150)
+    raw_ir[0:12] = b"OH_412_V30\x00\x00"
+    raw_ir[15:26] = b"MARSHALL_GB"
+    raw_ir[30:45] = b"\xff" * 15
+    parsed = decode_rx_ir_names(bytes(raw_ir))
+    assert len(parsed) == 10
+    assert parsed[0] == {"slot": 1, "name": "OH_412_V30"}
+    assert parsed[1] == {"slot": 2, "name": "MARSHALL_GB"}
+    assert parsed[2] == {"slot": 3, "name": ""}
+
+    banner = bytearray(64)
+    banner[7:10] = b"2.0"
+    banner[12:23] = b"MOOER_GE200"
+    info = parse_handshake_reply(bytes(banner))
+    assert info == {"device": "MOOER_GE200", "firmware": "2.0"}
+
+
+def test_usb_status_api_endpoint(tmp_path: Path):
+    app = create_app(root_dir=tmp_path)
+    client = TestClient(app)
+    res = client.get("/api/usb/status")
+    assert res.status_code == 200
+    body = res.json()
+    assert "connected" in body
+    assert "live_sync" in body
+    assert "auto_audition" in body
+    assert client.get("/favicon.ico").status_code == 204
+
+
+def test_rx_preset_dump_0xA9_and_live_block_update():
+    preset = default_preset_dict("BEST TIMES")
+    preset["blocks"]["amp"] = {"model": 21, "enabled": True, "params": [63, 37, 36, 52, 64, 82]}
+    payload_512 = encode_mo(preset)[MO_PAYLOAD_OFFSET : MO_PAYLOAD_OFFSET + 512]
+    slot, decoded = decode_rx_preset_dump(bytes([111]) + payload_512)  # 0-based 111 -> P112
+    assert slot == 112
+    assert decoded["name"] == "BEST TIMES"
+    assert decoded["blocks"]["amp"]["model"] == 21
+
+    # Simulate live hardware knob turn on AMP via 0x93
+    preset_copy = dict(decoded)
+    preset_copy["blocks"]["amp"]["params"][0] = 88
+    amp_frame = cmd_set_block_live(preset_copy, "amp")
+    amp_payload = amp_frame[5:-2]
+    assert apply_rx_block_update(decoded, CMD_BLOCK_AMP, amp_payload) is True
+    assert decoded["blocks"]["amp"]["params"][0] == 88
+
+    assert apply_rx_block_update(decoded, CMD_PRESET_VOL, bytes([73])) is True
+    assert decoded["preset_vol"] == 73
+
+
+def test_bulk_delete_and_smart_pull_upsert(tmp_path: Path):
+    app = create_app(root_dir=tmp_path)
+    store = app.state.store
+    client = TestClient(app)
+
+    # Create 3 presets & bulk delete 2 of them
+    ids = []
+    for i in range(3):
+        r = client.post("/api/presets", json={"name": f"TEMP {i}", "slot": 160 + i})
+        ids.append(r.json()["preset"]["id"])
+
+    del_res = client.post("/api/presets/bulk-delete", json={"ids": ids[:2]})
+    assert del_res.status_code == 200
+    assert del_res.json()["count"] == 2
+
+    remaining_ids = {p["id"] for p in client.get("/api/presets").json()}
+    assert ids[0] not in remaining_ids
+    assert ids[1] not in remaining_ids
+    assert ids[2] in remaining_ids
+
+    # Upsert pulled preset twice for slot 114 -> should reuse same record (no duplicate spam!)
+    d1 = default_preset_dict("WHOLE LOVE")
+    rec1, upd1 = store.upsert_pulled_preset(114, d1)
+    assert upd1 is False
+    d2 = default_preset_dict("WHOLE LOVE 2")
+    rec2, upd2 = store.upsert_pulled_preset(114, d2)
+    assert upd2 is True
+    assert rec2.id == rec1.id
+    assert rec2.data.name == "WHOLE LOVE 2"
+
+
+def test_usb_adapter_0xA5_sync_and_0xA6_manual_wheel_tracking(tmp_path: Path):
+    adapter = UsbHidDeviceAdapter(fallback=FileDeviceAdapter(tmp_path / "exports"))
+    adapter._connected = True
+    adapter._dev = object()  # mock open handle
+
+    p133 = default_preset_dict("80S ROCK")
+    p133["blocks"]["amp"] = {"model": 7, "enabled": True, "params": [72, 50, 60, 65, 55, 70]}
+    p146 = default_preset_dict("DAWN")
+    p146["blocks"]["reverb"] = {"model": 3, "enabled": True, "params": [20, 60, 80, 50, 0, 0]}
+
+    b133 = encode_mo(p133)[MO_PAYLOAD_OFFSET : MO_PAYLOAD_OFFSET + 512]
+    b146 = encode_mo(p146)[MO_PAYLOAD_OFFSET : MO_PAYLOAD_OFFSET + 512]
+
+    # Simulate GE200 streaming 0xA5 preset table for P133 (idx 132) and P146 (idx 145)
+    adapter._handle_rx_frame(Ge200Frame(CMD_PRESET_SYNC, bytes([132]) + b133, bytes([CMD_PRESET_SYNC, 132]) + b133))
+    adapter._handle_rx_frame(Ge200Frame(CMD_PRESET_SYNC, bytes([145]) + b146, bytes([CMD_PRESET_SYNC, 145]) + b146))
+
+    # Simulate physical wheel turning to P133 -> name must be 80S ROCK
+    adapter._handle_rx_frame(Ge200Frame(CMD_ACTIVE_SLOT, bytes([132]), bytes([CMD_ACTIVE_SLOT, 132])))
+    assert adapter.usb_details()["hw_active_slot"] == 133
+    assert adapter.usb_details()["hw_active_name"] == "80S ROCK"
+    slot, pulled = adapter.pull_active_preset()
+    assert slot == 133
+    assert pulled["name"] == "80S ROCK"
+    assert pulled["blocks"]["amp"]["model"] == 7
+
+    # Simulate physical wheel turning to P146 -> BOTH slot AND name update to P146: DAWN!
+    adapter._handle_rx_frame(Ge200Frame(CMD_ACTIVE_SLOT, bytes([145]), bytes([CMD_ACTIVE_SLOT, 145])))
+    assert adapter.usb_details()["hw_active_slot"] == 146
+    assert adapter.usb_details()["hw_active_name"] == "DAWN"
+    slot2, pulled2 = adapter.pull_active_preset()
+    assert slot2 == 146
+    assert pulled2["name"] == "DAWN"
+    assert pulled2["blocks"]["reverb"]["model"] == 3
+
+
+def test_sleep_wake_detection_and_stale_handle_cleanup(tmp_path: Path):
+    # Normal 40ms tick should NOT trigger sleep detection
+    assert UsbHidDeviceAdapter._detect_sleep_gap(1000.0, 100.0, 1000.04, 100.04) is False
+    # Mac slept 15 seconds (wall clock jumped +15s while monotonic only advanced 0.04s)
+    assert UsbHidDeviceAdapter._detect_sleep_gap(1000.0, 100.0, 1015.04, 100.04) is True
+
+    # Simulate RX error -> _rx_loop must ALWAYS close the stale handle & mark reconnecting=True
+    events = []
+    adapter = UsbHidDeviceAdapter(
+        fallback=FileDeviceAdapter(tmp_path / "exports"),
+        on_hardware_event=lambda name, data: events.append((name, data)),
+    )
+
+    class _FakeDeadHid:
+        closed = False
+
+        def read(self, _n, timeout_ms=40):
+            raise OSError("device suspended")
+
+        def close(self):
+            self.closed = True
+
+    fake = _FakeDeadHid()
+    adapter._dev = fake
+    adapter._connected = True
+    adapter._want_connected = True
+    adapter._rx_loop()
+
+    assert fake.closed is True
+    assert adapter._dev is None
+    assert adapter.is_connected is False
+    assert adapter.usb_details()["reconnecting"] is True
+    assert events and events[-1][0] == "usb_disconnected"
+    assert events[-1][1]["reconnecting"] is True
+
+    # Explicit user disconnect must cancel auto-reconnect
+    adapter.disconnect(user_initiated=True)
+    assert adapter.usb_details()["reconnecting"] is False
+
+
+def test_stalled_path_marks_needs_replug_after_two_timeouts(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    class _FakeTimeoutDevice:
+        def open_path(self, _path):
+            pass
+
+        def set_nonblocking(self, _flag):
+            pass
+
+        def read(self, _n, timeout_ms=40):
+            return b""
+
+        def write(self, _data):
+            return -1
+
+        def error(self):
+            return "IOHIDDeviceSetReport failed: (0xE00002D6) (iokit/common) I/O Timeout"
+
+        def close(self):
+            pass
+
+    fake_hid = types.SimpleNamespace(
+        enumerate=lambda _vid, _pid: [
+            {"path": b"DevSrvsID:999999", "serial_number": "TEST123", "vendor_id": 0x0483, "product_id": 0x5703}
+        ],
+        device=lambda: _FakeTimeoutDevice(),
+    )
+    monkeypatch.setitem(sys.modules, "hid", fake_hid)
+
+    adapter = UsbHidDeviceAdapter(fallback=FileDeviceAdapter(tmp_path / "exports"))
+
+    # Attempt 1: fails with I/O Timeout, stays in reconnecting state (gives freshly booted pedal 1 retry)
+    try:
+        adapter.connect()
+        assert False, "Expected RuntimeError on attempt 1"
+    except RuntimeError as exc:
+        assert "9V power" in str(exc)
+    d1 = adapter.usb_details()
+    assert d1["reconnecting"] is True
+    assert d1["needs_replug"] is False
+
+    # Attempt 2 on same DevSrvsID: marks needs_replug=True and stops retrying
+    try:
+        adapter.connect()
+        assert False, "Expected RuntimeError on attempt 2"
+    except RuntimeError:
+        pass
+    d2 = adapter.usb_details()
+    assert d2["needs_replug"] is True
+    assert d2["reconnecting"] is False
+

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ai-mooer-ge200": {
+      "command": "/path/to/AI-Mooer/.venv/bin/ai-mooer-mcp",
+      "args": [],
+      "env": {
+        "AI_MOOER_ROOT": "/path/to/AI-Mooer",
+        "AI_MOOER_URL": "http://127.0.0.1:8765"
+      }
+    }
+  }
+}

@@ -1,0 +1,21 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# macOS
+.DS_Store
+
+# Local Studio runtime state & personal preset exports
+data/
+exports/
+
+# Machine-specific Antigravity MCP config (copy from mcp_config.example.json)
+.agents/plugins/ai-mooer/mcp_config.json

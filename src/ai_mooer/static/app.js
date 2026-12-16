@@ -1,0 +1,1438 @@
+/* AI-Mooer GE200 Studio — Interactive Dark Studio Frontend (ESM, Zero-Build) */
+
+const state = {
+  catalog: null,
+  presets: [],
+  activePresetId: null,
+  selectedBlock: "amp",
+  guitarProfiles: [],
+  outputProfiles: [],
+  userIRs: [],
+  settings: {},
+  history: { undo: 0, redo: 0 },
+  ab: { A: false, B: false },
+  device: null,
+  usb: null,
+  searchQuery: "",
+  activeTag: "",
+  selectMode: false,
+  selectedIds: new Set(),
+  dragSourceKey: null,
+  tapTimestamps: [],
+};
+
+let ws = null;
+let patchDebounceTimer = null;
+
+// ---------------------------------------------------------------------------
+// API Helpers
+// ---------------------------------------------------------------------------
+async function api(path, options = {}) {
+  const opts = { ...options };
+  if (opts.body && !(opts.body instanceof FormData)) {
+    opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+    opts.body = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(path, opts);
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || resp.statusText);
+  }
+  return resp.json();
+}
+
+function toast(msg) {
+  const wrap = document.getElementById("toast-container");
+  const el = document.createElement("div");
+  el.className = "toast";
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3000);
+}
+
+function activePreset() {
+  return state.presets.find((p) => p.id === state.activePresetId) || state.presets[0] || null;
+}
+
+function getBlockDef(key) {
+  return state.catalog?.blocks.find((b) => b.key === key);
+}
+
+function getModelDef(blockKey, modelId) {
+  const list = state.catalog?.models[blockKey] || [];
+  return list.find((m) => m.id === Number(modelId)) || list[0] || null;
+}
+
+function getUserIR(slot) {
+  return state.userIRs.find((u) => u.slot === slot) || { slot, name: "", speaker: "", mic: "", description: "" };
+}
+
+function applyServerState(payload) {
+  state.presets = payload.presets || [];
+  state.activePresetId = payload.active_preset_id || (state.presets[0]?.id ?? null);
+  state.guitarProfiles = payload.guitar_profiles || [];
+  state.outputProfiles = payload.output_profiles || [];
+  state.userIRs = payload.user_irs || [];
+  state.settings = payload.settings || {};
+  state.history = payload.history || { undo: 0, redo: 0 };
+  state.ab = payload.ab || { A: false, B: false };
+  state.device = payload.device || null;
+  state.usb = payload.usb || null;
+
+  if (payload.reason && payload.reason.includes("mcp")) {
+    toast("Live update synced from Antigravity AI");
+  } else if (payload.reason === "usb_reconnected") {
+    toast("Auto-reconnected to Mooer GE200!");
+  } else if (payload.reason === "usb_needs_replug") {
+    toast("GE200 USB froze during Mac sleep — reboot GE200 power (9V) to auto-reconnect");
+  } else if (payload.reason === "usb_hotplug" && payload.meta?.detected) {
+    toast("Mooer GE200 detected on USB");
+  } else if (payload.reason === "usb_disconnected" && payload.meta?.error) {
+    toast(payload.meta.reconnecting ? `USB interrupted — waiting to reconnect…` : `GE200 USB disconnected: ${payload.meta.error}`);
+  }
+  renderAll();
+}
+
+// ---------------------------------------------------------------------------
+// Live WebSocket Connection
+// ---------------------------------------------------------------------------
+function connectWebSocket() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const pill = document.getElementById("ws-status");
+
+  ws.onopen = () => {
+    pill.className = "status-pill status-live";
+    pill.innerHTML = '<span class="dot"></span> Live Sync Ready';
+  };
+
+  ws.onmessage = (evt) => {
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.event === "state" && msg.payload) {
+        applyServerState(msg.payload);
+      }
+    } catch (e) {
+      console.error("WS parse error", e);
+    }
+  };
+
+  ws.onclose = () => {
+    pill.className = "status-pill status-connecting";
+    pill.innerHTML = '<span class="dot"></span> Reconnecting…';
+    setTimeout(connectWebSocket, 1800);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Preset Mutations
+// ---------------------------------------------------------------------------
+async function patchActivePreset(patch, immediate = false) {
+  const p = activePreset();
+  if (!p) return;
+  const run = async () => {
+    try {
+      await api(`/api/presets/${p.id}`, { method: "PATCH", body: patch });
+    } catch (e) {
+      toast(`Save error: ${e.message}`);
+    }
+  };
+  if (immediate) {
+    clearTimeout(patchDebounceTimer);
+    await run();
+  } else {
+    clearTimeout(patchDebounceTimer);
+    patchDebounceTimer = setTimeout(run, 140);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+function renderAll() {
+  renderTopbar();
+  renderSidebar();
+  renderPatchStrip();
+  renderSignalChain();
+  renderBlockEditor();
+  renderPerformanceControls();
+  renderMetadata();
+}
+
+function renderTopbar() {
+  const gSel = document.getElementById("active-guitar-select");
+  gSel.innerHTML = state.guitarProfiles
+    .map((g) => `<option value="${g.id}" ${g.id === state.settings.active_guitar_profile_id ? "selected" : ""}>${escapeHtml(g.name)}</option>`)
+    .join("");
+
+  const oSel = document.getElementById("active-output-select");
+  oSel.innerHTML = state.outputProfiles
+    .map((o) => `<option value="${o.id}" ${o.id === state.settings.active_output_profile_id ? "selected" : ""}>${escapeHtml(o.name)}</option>`)
+    .join("");
+
+  const activeOut = state.outputProfiles.find((o) => o.id === state.settings.active_output_profile_id);
+  const warn = document.getElementById("cab-output-warning");
+  if (activeOut && !activeOut.cab_sim_enabled) {
+    warn.classList.remove("hidden");
+  } else {
+    warn.classList.add("hidden");
+  }
+
+  document.getElementById("undo-count").textContent = state.history.undo;
+  document.getElementById("redo-count").textContent = state.history.redo;
+  document.getElementById("btn-undo").disabled = state.history.undo <= 0;
+  document.getElementById("btn-redo").disabled = state.history.redo <= 0;
+
+  const btnA = document.getElementById("btn-ab-load-a");
+  const btnB = document.getElementById("btn-ab-load-b");
+  btnA.disabled = !state.ab.A;
+  btnB.disabled = !state.ab.B;
+  btnA.classList.toggle("has-data", !!state.ab.A);
+  btnB.classList.toggle("has-data", !!state.ab.B);
+
+  const usbBtn = document.getElementById("btn-usb-toggle");
+  const usbText = document.getElementById("usb-btn-text");
+  const usbBar = document.getElementById("usb-live-bar");
+  const syncIrBtn = document.getElementById("btn-sync-hw-irs");
+
+  if (state.usb?.connected) {
+    usbBtn.className = "status-pill status-usb-btn usb-connected";
+    const slotTag = state.usb.hw_active_slot ? ` P${String(state.usb.hw_active_slot).padStart(3, "0")}` : "";
+    usbText.textContent = `USB Live${slotTag} • Disconnect`;
+    usbBtn.title = state.device?.note || "Connected to GE200 via USB HID. Click to disconnect.";
+    usbBar.classList.remove("hidden");
+
+    const liveBadge = document.getElementById("usb-live-badge");
+    const cachedCount = state.usb.hw_cached_count || 0;
+    const syncNote = cachedCount > 0 && cachedCount < 200 ? ` (${cachedCount}/200)` : "";
+    if (state.usb.hw_active_slot) {
+      const hwName = state.usb.hw_active_name ? `: ${state.usb.hw_active_name}` : "";
+      liveBadge.innerHTML = `<span class="dot"></span> GE200 P${String(state.usb.hw_active_slot).padStart(3, "0")}${escapeHtml(hwName)}${syncNote}`;
+    } else {
+      liveBadge.innerHTML = `<span class="dot"></span> GE200 LIVE${syncNote}`;
+    }
+
+    document.getElementById("toggle-usb-live-sync").checked = !!state.usb.live_sync;
+    document.getElementById("toggle-usb-auto-audition").checked = !!state.usb.auto_audition;
+
+    const hwSlotSel = document.getElementById("usb-hw-slot-select");
+    const hwSlotInput = document.getElementById("usb-hw-slot");
+    const hwSlots = state.usb.hw_slots || [];
+    if (hwSlots.length > 0) {
+      hwSlotSel.classList.remove("hidden");
+      hwSlotInput.classList.add("hidden");
+      const curSlot = state.usb.hw_active_slot || hwSlots[0].slot;
+      if (document.activeElement !== hwSlotSel) {
+        hwSlotSel.innerHTML = hwSlots
+          .map(
+            (s) =>
+              `<option value="${s.slot}" ${s.slot === curSlot ? "selected" : ""}>P${String(s.slot).padStart(3, "0")} ${escapeHtml(s.name)}</option>`
+          )
+          .join("");
+      }
+    } else {
+      hwSlotSel.classList.add("hidden");
+      hwSlotInput.classList.remove("hidden");
+      if (document.activeElement !== hwSlotInput && state.usb.hw_active_slot) {
+        hwSlotInput.value = state.usb.hw_active_slot;
+      }
+    }
+    syncIrBtn?.classList.remove("hidden");
+  } else if (state.usb?.needs_replug) {
+    usbBtn.className = "status-pill status-usb-btn usb-replug";
+    usbText.textContent = "Reboot GE200 Power (Auto-Reconnects)";
+    usbBtn.title = state.usb.last_error || "GE200 HID endpoint froze during Mac sleep. Power-cycle GE200 (9V) — Studio reconnects automatically once it boots.";
+    usbBar.classList.add("hidden");
+    syncIrBtn?.classList.add("hidden");
+  } else if (state.usb?.reconnecting) {
+    usbBtn.className = "status-pill status-usb-btn usb-detected";
+    usbText.textContent = "Reconnecting USB… (Cancel)";
+    usbBtn.title = state.usb.last_error || "Waiting for GE200 after Mac wake or cable replug. Click to cancel.";
+    usbBar.classList.add("hidden");
+    syncIrBtn?.classList.add("hidden");
+  } else if (state.usb?.detected_devices?.length > 0) {
+    usbBtn.className = "status-pill status-usb-btn usb-detected";
+    usbText.textContent = "GE200 Ready • Connect USB";
+    usbBtn.title = state.device?.note || "GE200 detected! Quit Mooer Studio and click to connect live.";
+    usbBar.classList.add("hidden");
+    syncIrBtn?.classList.add("hidden");
+  } else {
+    usbBtn.className = "status-pill status-usb-btn";
+    usbText.textContent = "Connect USB (.mo Bridge)";
+    usbBtn.title = state.device?.note || "Connect Mooer GE200 via USB or use .mo export.";
+    usbBar.classList.add("hidden");
+    syncIrBtn?.classList.add("hidden");
+  }
+}
+
+function getFilteredPresets() {
+  const q = state.searchQuery.trim().toLowerCase();
+  return state.presets.filter((p) => {
+    if (state.activeTag && !(p.tags || []).includes(state.activeTag)) return false;
+    if (!q) return true;
+    const hay = [p.data.name, p.song, p.artist, p.section, p.song_set, p.ai_notes, ...(p.tags || [])]
+      .join(" ")
+      .toLowerCase();
+    return q.split(/\s+/).every((tok) => hay.includes(tok));
+  });
+}
+
+function renderSidebar() {
+  // Prune any selected IDs that no longer exist
+  const validIds = new Set(state.presets.map((p) => p.id));
+  for (const id of Array.from(state.selectedIds)) {
+    if (!validIds.has(id)) state.selectedIds.delete(id);
+  }
+
+  // Update Select Mode UI
+  const selBtn = document.getElementById("btn-toggle-select-mode");
+  const bulkBar = document.getElementById("bulk-bar");
+  const bulkDelBtn = document.getElementById("btn-bulk-delete");
+  selBtn.textContent = state.selectMode ? "Done" : "Select";
+  selBtn.classList.toggle("btn-secondary", state.selectMode);
+  bulkBar.classList.toggle("hidden", !state.selectMode);
+  bulkDelBtn.textContent = `Delete (${state.selectedIds.size})`;
+  bulkDelBtn.disabled = state.selectedIds.size === 0;
+
+  // Tag filter pills
+  const tagCounts = new Map();
+  for (const p of state.presets) {
+    for (const t of p.tags || []) {
+      tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+    }
+  }
+  const tagBar = document.getElementById("tag-filter-bar");
+  const tags = Array.from(tagCounts.keys()).sort();
+  tagBar.innerHTML =
+    `<button class="tag-pill ${!state.activeTag ? "active" : ""}" data-tag="">All (${state.presets.length})</button>` +
+    tags
+      .map(
+        (t) =>
+          `<button class="tag-pill ${state.activeTag === t ? "active" : ""}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`
+      )
+      .join("");
+
+  tagBar.querySelectorAll(".tag-pill").forEach((btn) => {
+    btn.onclick = () => {
+      state.activeTag = btn.dataset.tag || "";
+      renderSidebar();
+    };
+  });
+
+  // Filtered preset cards
+  const filtered = getFilteredPresets();
+  const list = document.getElementById("preset-list");
+  list.innerHTML = "";
+  for (const p of filtered) {
+    const isChecked = state.selectedIds.has(p.id);
+    const card = document.createElement("div");
+    card.className = `preset-card ${p.id === state.activePresetId ? "active" : ""} ${state.selectMode && isChecked ? "bulk-selected" : ""}`;
+    const ampM = getModelDef("amp", p.data.blocks.amp?.model);
+    const cabM = getModelDef("cab", p.data.blocks.cab?.model);
+    const metaLine = [p.artist, p.song].filter(Boolean).join(" — ") || p.song_set || "Custom Patch";
+    const ampText = p.data.blocks.amp?.enabled ? ampM?.code || "AMP" : "AMP OFF";
+    const cabText = p.data.blocks.cab?.enabled ? cabM?.code || "CAB" : "CAB OFF";
+
+    card.innerHTML = `
+      <div class="preset-card-top">
+        ${state.selectMode ? `<input type="checkbox" class="preset-select-cb" ${isChecked ? "checked" : ""} />` : ""}
+        <span class="preset-slot-badge">P${String(p.slot).padStart(3, "0")}</span>
+        <span class="preset-card-name">${escapeHtml(p.data.name)}</span>
+        <span class="section-badge">${escapeHtml(p.section || "Full")}</span>
+        ${!state.selectMode ? `<button class="preset-card-del" title="Delete preset">✕</button>` : ""}
+      </div>
+      <div class="preset-card-meta">${escapeHtml(metaLine)}</div>
+      <div class="preset-card-gear">${escapeHtml(ampText)} → ${escapeHtml(cabText)}</div>
+    `;
+
+    if (state.selectMode) {
+      const cb = card.querySelector(".preset-select-cb");
+      const toggle = () => {
+        if (state.selectedIds.has(p.id)) state.selectedIds.delete(p.id);
+        else state.selectedIds.add(p.id);
+        renderSidebar();
+      };
+      cb.onclick = (e) => {
+        e.stopPropagation();
+        toggle();
+      };
+      card.onclick = toggle;
+    } else {
+      card.querySelector(".preset-card-del").onclick = async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Delete preset "P${String(p.slot).padStart(3, "0")} ${p.data.name}"?`)) return;
+        await api(`/api/presets/${p.id}`, { method: "DELETE" });
+        toast(`Deleted "${p.data.name}"`);
+      };
+      card.onclick = async () => {
+        await api(`/api/presets/${p.id}/activate`, { method: "POST" });
+      };
+    }
+    list.appendChild(card);
+  }
+}
+
+function renderPatchStrip() {
+  const p = activePreset();
+  if (!p) return;
+
+  const slotEl = document.getElementById("preset-slot");
+  if (document.activeElement !== slotEl) slotEl.value = p.slot;
+
+  const nameEl = document.getElementById("preset-name");
+  if (document.activeElement !== nameEl) nameEl.value = p.data.name;
+
+  const volSlider = document.getElementById("preset-vol-slider");
+  volSlider.value = p.data.preset_vol;
+  document.getElementById("preset-vol-val").textContent = p.data.preset_vol;
+
+  const bpmEl = document.getElementById("preset-bpm");
+  if (document.activeElement !== bpmEl) bpmEl.value = p.data.bpm;
+
+  document.getElementById("toggle-auto-export").checked = !!state.settings.auto_export_mo;
+}
+
+function renderSignalChain() {
+  const p = activePreset();
+  const container = document.getElementById("signal-chain");
+  if (!p || !state.catalog) {
+    container.innerHTML = "";
+    return;
+  }
+
+  container.innerHTML = "";
+  for (const key of p.data.chain) {
+    const def = getBlockDef(key);
+    const blk = p.data.blocks[key];
+    if (!def || !blk) continue;
+
+    const model = getModelDef(key, blk.model);
+    let protoLabel = model ? model.prototype : "";
+    let codeLabel = model ? model.code : `#${blk.model}`;
+
+    if (key === "cab" && blk.model >= 27) {
+      const ir = getUserIR(blk.model - 26);
+      if (ir.name) {
+        protoLabel = ir.name;
+      }
+    }
+
+    const tile = document.createElement("div");
+    tile.className = `chain-tile ${state.selectedBlock === key ? "selected" : ""} ${blk.enabled ? "" : "bypassed"}`;
+    tile.style.setProperty("--block-color", def.color);
+    tile.draggable = true;
+    tile.dataset.key = key;
+
+    const isCtrl = !!p.data.ctrl?.targets?.[key];
+    tile.innerHTML = `
+      <div class="tile-top">
+        <span class="tile-label">${escapeHtml(def.label)}</span>
+        <button class="tile-led ${blk.enabled ? "on" : ""}" title="Toggle ${escapeHtml(def.label)} ON/OFF"></button>
+      </div>
+      <div class="tile-code">${escapeHtml(codeLabel)}</div>
+      <div class="tile-proto">${escapeHtml(protoLabel)}</div>
+      <div class="tile-badges">
+        ${isCtrl ? '<span class="tile-ctrl-tag">CTRL</span>' : ""}
+      </div>
+    `;
+
+    tile.querySelector(".tile-led").onclick = (e) => {
+      e.stopPropagation();
+      blk.enabled = !blk.enabled;
+      renderSignalChain();
+      if (state.selectedBlock === key) renderBlockEditor();
+      patchActivePreset({ data: { blocks: { [key]: { enabled: blk.enabled } } } }, true);
+    };
+
+    tile.onclick = () => {
+      state.selectedBlock = key;
+      renderSignalChain();
+      renderBlockEditor();
+    };
+
+    // Drag-and-drop signal chain reordering
+    tile.addEventListener("dragstart", (e) => {
+      state.dragSourceKey = key;
+      tile.classList.add("dragging");
+      e.dataTransfer.effectAllowed = "move";
+    });
+    tile.addEventListener("dragend", () => {
+      tile.classList.remove("dragging");
+      container.querySelectorAll(".drag-target").forEach((el) => el.classList.remove("drag-target"));
+      state.dragSourceKey = null;
+    });
+    tile.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (state.dragSourceKey && state.dragSourceKey !== key) {
+        tile.classList.add("drag-target");
+      }
+    });
+    tile.addEventListener("dragleave", () => {
+      tile.classList.remove("drag-target");
+    });
+    tile.addEventListener("drop", (e) => {
+      e.preventDefault();
+      tile.classList.remove("drag-target");
+      const src = state.dragSourceKey;
+      if (!src || src === key) return;
+      const chain = [...p.data.chain];
+      const fromIdx = chain.indexOf(src);
+      const toIdx = chain.indexOf(key);
+      if (fromIdx === -1 || toIdx === -1) return;
+      chain.splice(fromIdx, 1);
+      chain.splice(toIdx, 0, src);
+      p.data.chain = chain;
+      renderSignalChain();
+      patchActivePreset({ data: { chain } }, true);
+    });
+
+    container.appendChild(tile);
+  }
+}
+
+function renderBlockEditor() {
+  const p = activePreset();
+  if (!p || !state.catalog) return;
+
+  const key = state.selectedBlock;
+  const def = getBlockDef(key);
+  const blk = p.data.blocks[key];
+  const models = state.catalog.models[key] || [];
+  const model = getModelDef(key, blk.model);
+
+  const pill = document.getElementById("editor-block-pill");
+  pill.textContent = def.label;
+  pill.style.background = def.color;
+
+  const enabledChk = document.getElementById("editor-block-enabled");
+  enabledChk.checked = !!blk.enabled;
+  document.getElementById("editor-block-state-text").textContent = blk.enabled ? "ON" : "BYPASS";
+  enabledChk.onchange = () => {
+    blk.enabled = enabledChk.checked;
+    document.getElementById("editor-block-state-text").textContent = blk.enabled ? "ON" : "BYPASS";
+    renderSignalChain();
+    patchActivePreset({ data: { blocks: { [key]: { enabled: blk.enabled } } } }, true);
+  };
+
+  // Dual-named model selector: GE200 Code — Real Prototype (or User IR Name)
+  const sel = document.getElementById("editor-model-select");
+  sel.innerHTML = models
+    .map((m) => {
+      let proto = m.prototype;
+      if (key === "cab" && m.id >= 27) {
+        const ir = getUserIR(m.id - 26);
+        if (ir.name) proto = `User IR: ${ir.name}`;
+      }
+      return `<option value="${m.id}" ${m.id === blk.model ? "selected" : ""}>${escapeHtml(m.code)} — ${escapeHtml(proto)}</option>`;
+    })
+    .join("");
+  sel.onchange = () => {
+    blk.model = Number(sel.value);
+    renderSignalChain();
+    renderBlockEditor();
+    patchActivePreset({ data: { blocks: { [key]: { model: blk.model } } } }, true);
+  };
+
+  // Prototype & character bar
+  let protoText = model?.prototype || "";
+  let charText = model?.character || "";
+  if (key === "cab" && blk.model >= 27) {
+    const ir = getUserIR(blk.model - 26);
+    if (ir.name) {
+      protoText = `${ir.name} (${ir.speaker || "Custom IR"})`;
+      charText = ir.description || `Mic: ${ir.mic || "Custom"}`;
+    }
+  }
+  document.getElementById("model-prototype").textContent = protoText;
+  document.getElementById("model-character").textContent = charText;
+  document.getElementById("model-tags").innerHTML = (model?.tags || [])
+    .map((t) => `<span class="model-tag">${escapeHtml(t)}</span>`)
+    .join("");
+
+  // Extra block actions (e.g., Sync Delay to BPM)
+  const extraWrap = document.getElementById("editor-extra-actions");
+  extraWrap.innerHTML = "";
+  if (key === "delay") {
+    const syncBtn = document.createElement("button");
+    syncBtn.className = "btn btn-sm btn-secondary";
+    syncBtn.textContent = `Sync Time to ${p.data.bpm} BPM`;
+    syncBtn.onclick = () => {
+      const subIdx = blk.params[3] || 1;
+      const quarterMs = 60000 / (p.data.bpm || 120);
+      const multMap = [1, 1, 2 / 3, 1.5, 0.5, 1 / 3, 0.75, 0.25, 1 / 6, 0.375];
+      const ms = Math.max(40, Math.min(2500, Math.round(quarterMs * (multMap[subIdx] || 1))));
+      p.data.delay_time_a = ms;
+      renderBlockEditor();
+      patchActivePreset({ data: { delay_time_a: ms } }, true);
+      toast(`Delay Time synced to ${ms} ms`);
+    };
+    extraWrap.appendChild(syncBtn);
+  } else if (key === "eq") {
+    const flatBtn = document.createElement("button");
+    flatBtn.className = "btn btn-sm btn-ghost";
+    flatBtn.textContent = "Flatten EQ (0 dB)";
+    flatBtn.onclick = () => {
+      blk.params = [12, 12, 12, 12, 12, 12];
+      renderBlockEditor();
+      patchActivePreset({ data: { blocks: { eq: { params: blk.params } } } }, true);
+    };
+    extraWrap.appendChild(flatBtn);
+  }
+
+  // EQ Curve Visualizer
+  const eqWrap = document.getElementById("eq-visualizer-wrap");
+  if (key === "eq") {
+    eqWrap.classList.remove("hidden");
+    renderEqCurve(model, blk, p.data.eq_freqs);
+  } else {
+    eqWrap.classList.add("hidden");
+  }
+
+  // Controls grid
+  const controls = document.getElementById("editor-controls");
+  controls.innerHTML = "";
+
+  if (key === "cab" && blk.model >= 27) {
+    const ir = getUserIR(blk.model - 26);
+    const banner = document.createElement("div");
+    banner.className = "user-ir-banner";
+    banner.innerHTML = `
+      <h4>User IR Slot ${ir.slot}: ${escapeHtml(ir.name || "Unregistered Slot")}</h4>
+      <p>${escapeHtml(ir.description || "Click 'Rig & User IRs' in the top bar to register this IR's cabinet/speaker/mic details so AI can choose it accurately.")}</p>
+    `;
+    controls.appendChild(banner);
+  }
+
+  for (const param of model?.params || []) {
+    const currentVal = readParamValue(p, key, param);
+    if (param.options && param.options.length > 0) {
+      const card = document.createElement("div");
+      card.className = "option-card";
+      const minVal = param.min_val;
+      card.innerHTML = `
+        <span class="knob-label">${escapeHtml(param.label)}</span>
+        <select>
+          ${param.options
+            .map((opt, idx) => {
+              const v = minVal + idx;
+              return `<option value="${v}" ${v === currentVal ? "selected" : ""}>${escapeHtml(opt)}</option>`;
+            })
+            .join("")}
+        </select>
+      `;
+      card.querySelector("select").onchange = (e) => {
+        writeParamValue(p, key, param, Number(e.target.value), true);
+      };
+      controls.appendChild(card);
+    } else {
+      controls.appendChild(createRotaryKnob(p, key, def.color, param, currentVal));
+    }
+  }
+}
+
+function readParamValue(preset, blockKey, param) {
+  if (param.byte_index === 10) return preset.data.eq_freqs[0] ?? 100;
+  if (param.byte_index === 11) return preset.data.eq_freqs[1] ?? 600;
+  if (param.byte_index === 12) return preset.data.eq_freqs[2] ?? 1250;
+  if (param.byte_index === 13) return preset.data.delay_time_a ?? 480;
+  if (param.byte_index === 14) return preset.data.delay_time_b ?? 1000;
+  return preset.data.blocks[blockKey].params[param.byte_index] ?? param.default;
+}
+
+function writeParamValue(preset, blockKey, param, value, immediate = false) {
+  const clamped = Math.max(param.min_val, Math.min(param.max_val, Math.round(value)));
+  if (param.byte_index === 10 || param.byte_index === 11 || param.byte_index === 12) {
+    preset.data.eq_freqs[param.byte_index - 10] = clamped;
+    if (blockKey === "eq") {
+      renderEqCurve(getModelDef("eq", preset.data.blocks.eq.model), preset.data.blocks.eq, preset.data.eq_freqs);
+    }
+    patchActivePreset({ data: { eq_freqs: [...preset.data.eq_freqs] } }, immediate);
+    return;
+  }
+  if (param.byte_index === 13) {
+    preset.data.delay_time_a = clamped;
+    patchActivePreset({ data: { delay_time_a: clamped } }, immediate);
+    return;
+  }
+  if (param.byte_index === 14) {
+    preset.data.delay_time_b = clamped;
+    patchActivePreset({ data: { delay_time_b: clamped } }, immediate);
+    return;
+  }
+
+  preset.data.blocks[blockKey].params[param.byte_index] = clamped;
+  if (blockKey === "eq") {
+    renderEqCurve(getModelDef("eq", preset.data.blocks.eq.model), preset.data.blocks.eq, preset.data.eq_freqs);
+  }
+  patchActivePreset(
+    { data: { blocks: { [blockKey]: { params: [...preset.data.blocks[blockKey].params] } } } },
+    immediate
+  );
+}
+
+function formatParamDisplay(param, val) {
+  const disp = val + (param.display_offset || 0);
+  const sign = param.display_offset && disp > 0 ? "+" : "";
+  return `${sign}${disp}${param.unit ? " " + param.unit : ""}`;
+}
+
+function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
+  let val = initialVal;
+  const card = document.createElement("div");
+  card.className = "knob-card";
+
+  const label = document.createElement("span");
+  label.className = "knob-label";
+  label.textContent = param.label;
+
+  const svgWrap = document.createElement("div");
+  svgWrap.className = "knob-svg-wrap";
+  svgWrap.title = "Drag vertically or scroll wheel • Double-click to reset";
+
+  const valEl = document.createElement("span");
+  valEl.className = "knob-value";
+
+  const renderSvg = () => {
+    const pct = (val - param.min_val) / Math.max(1, param.max_val - param.min_val);
+    const startAngle = -135;
+    const endAngle = 135;
+    const angle = startAngle + pct * (endAngle - startAngle);
+    const rad = ((angle - 90) * Math.PI) / 180;
+    const cx = 34;
+    const cy = 34;
+    const r = 25;
+    const px = cx + (r - 6) * Math.cos(rad);
+    const py = cy + (r - 6) * Math.sin(rad);
+
+    const arcPath = describeArc(cx, cy, r, startAngle, angle);
+    const bgArc = describeArc(cx, cy, r, startAngle, endAngle);
+
+    svgWrap.innerHTML = `
+      <svg viewBox="0 0 68 68" width="68" height="68">
+        <path d="${bgArc}" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="4.5" stroke-linecap="round"/>
+        <path d="${arcPath}" fill="none" stroke="${accentColor}" stroke-width="4.5" stroke-linecap="round"/>
+        <circle cx="${cx}" cy="${cy}" r="18" fill="#171b26" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+        <line x1="${cx}" y1="${cy}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="#f8fafc" stroke-width="2.4" stroke-linecap="round"/>
+      </svg>
+    `;
+    valEl.textContent = formatParamDisplay(param, val);
+  };
+
+  renderSvg();
+
+  // Drag vertical interaction
+  let dragging = false;
+  let startY = 0;
+  let startVal = val;
+
+  svgWrap.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    startY = e.clientY;
+    startVal = val;
+    svgWrap.setPointerCapture(e.pointerId);
+  });
+
+  svgWrap.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const dy = startY - e.clientY;
+    const span = param.max_val - param.min_val;
+    const sensitivity = span > 500 ? span / 180 : span > 50 ? span / 130 : span / 110;
+    const next = Math.max(param.min_val, Math.min(param.max_val, Math.round(startVal + dy * sensitivity)));
+    if (next !== val) {
+      val = next;
+      renderSvg();
+      writeParamValue(preset, blockKey, param, val, false);
+    }
+  });
+
+  svgWrap.addEventListener("pointerup", () => {
+    if (!dragging) return;
+    dragging = false;
+    writeParamValue(preset, blockKey, param, val, true);
+  });
+
+  svgWrap.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const step = param.max_val - param.min_val > 500 ? 25 : 1;
+    const dir = e.deltaY < 0 ? 1 : -1;
+    const next = Math.max(param.min_val, Math.min(param.max_val, val + dir * step));
+    if (next !== val) {
+      val = next;
+      renderSvg();
+      writeParamValue(preset, blockKey, param, val, false);
+    }
+  });
+
+  svgWrap.addEventListener("dblclick", () => {
+    val = param.default;
+    renderSvg();
+    writeParamValue(preset, blockKey, param, val, true);
+  });
+
+  card.append(label, svgWrap, valEl);
+  return card;
+}
+
+function polarToCartesian(cx, cy, r, angleDeg) {
+  const rad = ((angleDeg - 90) * Math.PI) / 180;
+  return { x: cx + r * Math.cos(rad), y: cy + r * Math.sin(rad) };
+}
+
+function describeArc(cx, cy, r, startAngle, endAngle) {
+  if (Math.abs(endAngle - startAngle) < 0.5) return "";
+  const start = polarToCartesian(cx, cy, r, endAngle);
+  const end = polarToCartesian(cx, cy, r, startAngle);
+  const largeArcFlag = endAngle - startAngle <= 180 ? "0" : "1";
+  return `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} A ${r} ${r} 0 ${largeArcFlag} 0 ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive SVG EQ Frequency Response Graph
+// ---------------------------------------------------------------------------
+function renderEqCurve(model, blk, eqFreqs) {
+  const svg = document.getElementById("eq-curve-svg");
+  const W = 720;
+  const H = 170;
+  const midY = H / 2;
+
+  let bands = [];
+  if (model.id === 1) {
+    bands = [
+      { label: "100Hz", db: (blk.params[0] ?? 12) - 12 },
+      { label: "250Hz", db: (blk.params[1] ?? 12) - 12 },
+      { label: "630Hz", db: (blk.params[2] ?? 12) - 12 },
+      { label: "1.6kHz", db: (blk.params[3] ?? 12) - 12 },
+      { label: "4kHz", db: (blk.params[4] ?? 12) - 12 },
+    ];
+  } else if (model.id === 2) {
+    bands = [
+      { label: "80Hz", db: (blk.params[0] ?? 12) - 12 },
+      { label: "240Hz", db: (blk.params[1] ?? 12) - 12 },
+      { label: "750Hz", db: (blk.params[2] ?? 12) - 12 },
+      { label: "2.2kHz", db: (blk.params[3] ?? 12) - 12 },
+      { label: "6.6kHz", db: (blk.params[4] ?? 12) - 12 },
+    ];
+  } else if (model.id === 3) {
+    bands = [
+      { label: "100Hz", db: (blk.params[0] ?? 12) - 12 },
+      { label: "200Hz", db: (blk.params[1] ?? 12) - 12 },
+      { label: "400Hz", db: (blk.params[2] ?? 12) - 12 },
+      { label: "800Hz", db: (blk.params[3] ?? 12) - 12 },
+      { label: "1.6kHz", db: (blk.params[4] ?? 12) - 12 },
+      { label: "3.2kHz", db: (blk.params[5] ?? 12) - 12 },
+    ];
+  } else {
+    bands = [
+      { label: `${eqFreqs[0] || 100}Hz`, db: (blk.params[0] ?? 12) - 12 },
+      { label: `${eqFreqs[1] || 600}Hz`, db: (blk.params[1] ?? 12) - 12 },
+      { label: `${eqFreqs[2] || 1250}Hz`, db: (blk.params[2] ?? 12) - 12 },
+    ];
+  }
+
+  const padX = 56;
+  const usableW = W - padX * 2;
+  const pts = bands.map((b, i) => {
+    const x = padX + (usableW * i) / Math.max(1, bands.length - 1);
+    const y = midY - (b.db / 12) * 56;
+    return { x, y, ...b };
+  });
+
+  // Smooth cubic path
+  let d = `M 0 ${midY} L ${pts[0].x} ${pts[0].y}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[i];
+    const p1 = pts[i + 1];
+    const cx = (p0.x + p1.x) / 2;
+    d += ` C ${cx} ${p0.y}, ${cx} ${p1.y}, ${p1.x} ${p1.y}`;
+  }
+  d += ` L ${W} ${midY}`;
+
+  const area = `${d} L ${W} ${midY} L 0 ${midY} Z`;
+
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.38" />
+        <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.04" />
+      </linearGradient>
+    </defs>
+    <line x1="0" y1="${midY - 56}" x2="${W}" y2="${midY - 56}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>
+    <line x1="0" y1="${midY}" x2="${W}" y2="${midY}" stroke="rgba(255,255,255,0.18)"/>
+    <line x1="0" y1="${midY + 56}" x2="${W}" y2="${midY + 56}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>
+    <text x="10" y="${midY - 52}" fill="#7b879e" font-size="10">+12dB</text>
+    <text x="10" y="${midY - 4}" fill="#7b879e" font-size="10">0dB</text>
+    <text x="10" y="${midY + 64}" fill="#7b879e" font-size="10">-12dB</text>
+    <path d="${area}" fill="url(#eqFill)" />
+    <path d="${d}" fill="none" stroke="#60a5fa" stroke-width="2.6" />
+    ${pts
+      .map(
+        (pt) => `
+      <circle cx="${pt.x}" cy="${pt.y}" r="5.5" fill="#1d4ed8" stroke="#93c5fd" stroke-width="2"/>
+      <text x="${pt.x}" y="${H - 10}" text-anchor="middle" fill="#b4bfd4" font-size="10.5">${escapeHtml(pt.label)}</text>
+      <text x="${pt.x}" y="${pt.y - 10}" text-anchor="middle" fill="#e2e8f0" font-size="10">${pt.db > 0 ? "+" : ""}${pt.db}dB</text>
+    `
+      )
+      .join("")}
+  `;
+}
+
+// ---------------------------------------------------------------------------
+// Performance Controls (CTRL / TAP & EXP 1 / EXP 2)
+// ---------------------------------------------------------------------------
+function renderPerformanceControls() {
+  const p = activePreset();
+  if (!p || !state.catalog) return;
+
+  // CTRL vs TAP segmented switch
+  document.querySelectorAll("#ctrl-mode-toggle .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === p.data.ctrl.mode);
+    btn.onclick = () => {
+      p.data.ctrl.mode = btn.dataset.mode;
+      renderPerformanceControls();
+      patchActivePreset({ data: { ctrl: { mode: p.data.ctrl.mode } } }, true);
+    };
+  });
+
+  // CTRL toggle targets
+  const ctrlGrid = document.getElementById("ctrl-targets-grid");
+  ctrlGrid.innerHTML = "";
+  for (const b of state.catalog.blocks) {
+    const active = !!p.data.ctrl.targets[b.key];
+    const btn = document.createElement("button");
+    btn.className = `ctrl-pill ${active ? "active" : ""}`;
+    btn.textContent = b.label;
+    btn.onclick = () => {
+      p.data.ctrl.targets[b.key] = !active;
+      renderPerformanceControls();
+      renderSignalChain();
+      patchActivePreset({ data: { ctrl: { targets: { [b.key]: !active } } } }, true);
+    };
+    ctrlGrid.appendChild(btn);
+  }
+
+  // EXP1 & EXP2 dropdowns
+  const targets = state.catalog.exp_targets;
+  const populateExp = (modSelId, paramSelId, modKey, paramKey) => {
+    const mSel = document.getElementById(modSelId);
+    const pSel = document.getElementById(paramSelId);
+    const curMod = p.data.exp[modKey] ?? 0;
+    const curParam = p.data.exp[paramKey] ?? 0;
+
+    mSel.innerHTML = Object.entries(targets)
+      .map(([id, info]) => `<option value="${id}" ${Number(id) === curMod ? "selected" : ""}>${escapeHtml(info.module)}</option>`)
+      .join("");
+
+    const params = targets[String(curMod)]?.params || ["LEVEL"];
+    pSel.innerHTML = params
+      .map((name, idx) => `<option value="${idx}" ${idx === curParam ? "selected" : ""}>${escapeHtml(name)}</option>`)
+      .join("");
+
+    mSel.onchange = () => {
+      p.data.exp[modKey] = Number(mSel.value);
+      p.data.exp[paramKey] = 0;
+      renderPerformanceControls();
+      patchActivePreset({ data: { exp: { [modKey]: p.data.exp[modKey], [paramKey]: 0 } } }, true);
+    };
+    pSel.onchange = () => {
+      p.data.exp[paramKey] = Number(pSel.value);
+      patchActivePreset({ data: { exp: { [paramKey]: p.data.exp[paramKey] } } }, true);
+    };
+  };
+
+  populateExp("exp1-module", "exp1-param", "exp1_module", "exp1_param");
+  populateExp("exp2-module", "exp2-param", "exp2_module", "exp2_param");
+
+  const volPos = document.getElementById("exp-vol-pos");
+  volPos.value = String(p.data.exp.vol_position ?? 0);
+  volPos.onchange = () => {
+    p.data.exp.vol_position = Number(volPos.value);
+    patchActivePreset({ data: { exp: { vol_position: p.data.exp.vol_position } } }, true);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Song Metadata & AI Notes
+// ---------------------------------------------------------------------------
+function renderMetadata() {
+  const p = activePreset();
+  if (!p) return;
+
+  const setIfUnfocused = (id, val) => {
+    const el = document.getElementById(id);
+    if (document.activeElement !== el) el.value = val ?? "";
+  };
+
+  setIfUnfocused("meta-artist", p.artist);
+  setIfUnfocused("meta-song", p.song);
+  setIfUnfocused("meta-section", p.section || "Full");
+  setIfUnfocused("meta-song-set", p.song_set);
+  setIfUnfocused("meta-tags", (p.tags || []).join(", "));
+  setIfUnfocused("meta-ai-notes", p.ai_notes);
+
+  const srcWrap = document.getElementById("rig-sources-wrap");
+  const srcList = document.getElementById("rig-sources-list");
+  if (p.rig_sources && p.rig_sources.length > 0) {
+    srcWrap.classList.remove("hidden");
+    srcList.innerHTML = p.rig_sources.map((s) => `<span class="source-pill">${escapeHtml(s)}</span>`).join("");
+  } else {
+    srcWrap.classList.add("hidden");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rig & User IR Modal
+// ---------------------------------------------------------------------------
+function renderRigModal() {
+  const gList = document.getElementById("guitar-profiles-list");
+  gList.innerHTML = state.guitarProfiles
+    .map(
+      (g) => `
+    <div class="profile-item">
+      <div>
+        <strong>${escapeHtml(g.name)}</strong>
+        <small>${escapeHtml(g.pickups)} • ${escapeHtml(g.tuning)} ${g.scale_notes ? "— " + escapeHtml(g.scale_notes) : ""}</small>
+      </div>
+      <button class="btn btn-xs btn-danger-ghost" data-del-gtr="${g.id}">Remove</button>
+    </div>`
+    )
+    .join("");
+  gList.querySelectorAll("[data-del-gtr]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api(`/api/profiles/guitar/${btn.dataset.delGtr}`, { method: "DELETE" });
+        renderRigModal();
+      } catch (e) {
+        toast(e.message);
+      }
+    };
+  });
+
+  const oList = document.getElementById("output-profiles-list");
+  oList.innerHTML = state.outputProfiles
+    .map(
+      (o) => `
+    <div class="profile-item">
+      <div>
+        <strong>${escapeHtml(o.name)}</strong>
+        <small>Mode: ${escapeHtml(o.mode)} • CAB Sim: ${o.cab_sim_enabled ? "ON" : "OFF"} ${o.notes ? "— " + escapeHtml(o.notes) : ""}</small>
+      </div>
+      <button class="btn btn-xs btn-danger-ghost" data-del-out="${o.id}">Remove</button>
+    </div>`
+    )
+    .join("");
+  oList.querySelectorAll("[data-del-out]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await api(`/api/profiles/output/${btn.dataset.delOut}`, { method: "DELETE" });
+        renderRigModal();
+      } catch (e) {
+        toast(e.message);
+      }
+    };
+  });
+
+  const irGrid = document.getElementById("user-irs-grid");
+  irGrid.innerHTML = state.userIRs
+    .map(
+      (ir) => `
+    <div class="ir-row" data-slot="${ir.slot}">
+      <span class="ir-slot-tag">IR-${ir.slot}</span>
+      <input class="ir-name" type="text" placeholder="IR Name (e.g. OwnHammer 412 V30)" value="${escapeHtml(ir.name)}" />
+      <input class="ir-speaker" type="text" placeholder="Speaker" value="${escapeHtml(ir.speaker)}" />
+      <input class="ir-mic" type="text" placeholder="Mic" value="${escapeHtml(ir.mic)}" />
+      <input class="ir-desc" type="text" placeholder="Character / notes for AI" value="${escapeHtml(ir.description)}" />
+      <button class="btn btn-xs btn-primary ir-save">Save</button>
+    </div>`
+    )
+    .join("");
+  irGrid.querySelectorAll(".ir-row").forEach((row) => {
+    row.querySelector(".ir-save").onclick = async () => {
+      const slot = Number(row.dataset.slot);
+      await api(`/api/user-irs/${slot}`, {
+        method: "PUT",
+        body: {
+          name: row.querySelector(".ir-name").value.trim(),
+          speaker: row.querySelector(".ir-speaker").value.trim(),
+          mic: row.querySelector(".ir-mic").value.trim(),
+          description: row.querySelector(".ir-desc").value.trim(),
+        },
+      });
+      toast(`Saved User IR-${slot}`);
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// File Import / Export & Event Wiring
+// ---------------------------------------------------------------------------
+async function importMoFiles(fileList) {
+  if (!fileList || fileList.length === 0) return;
+  const fd = new FormData();
+  for (const f of fileList) fd.append("files", f);
+  try {
+    const res = await api("/api/mo/import", { method: "POST", body: fd });
+    if (res.imported?.length) {
+      toast(`Imported ${res.imported.length} .mo preset(s)`);
+    }
+    if (res.errors?.length) {
+      toast(`Import error: ${res.errors[0].error}`);
+    }
+  } catch (e) {
+    toast(`Import failed: ${e.message}`);
+  }
+}
+
+function wireEvents() {
+  // USB Live Hardware Controls
+  document.getElementById("btn-usb-toggle").onclick = async () => {
+    try {
+      if (state.usb?.connected || state.usb?.reconnecting || state.usb?.needs_replug) {
+        await api("/api/usb/disconnect", { method: "POST" });
+        toast("Disconnected GE200 USB (Mooer Studio can connect now)");
+      } else {
+        toast("Connecting to Mooer GE200 USB HID…");
+        await api("/api/usb/connect", { method: "POST" });
+        toast("Connected live to Mooer GE200!");
+      }
+    } catch (e) {
+      let msg = e.message;
+      try {
+        msg = JSON.parse(e.message).detail || msg;
+      } catch {}
+      toast(`USB Error: ${msg}`);
+    }
+  };
+
+  document.getElementById("toggle-usb-live-sync").onchange = async (e) => {
+    await api("/api/usb/live-sync", { method: "POST", body: { enabled: e.target.checked } });
+    toast(`Live Edits to GE200: ${e.target.checked ? "ON" : "OFF"}`);
+  };
+
+  document.getElementById("toggle-usb-auto-audition").onchange = async (e) => {
+    await api("/api/usb/live-sync", { method: "POST", body: { auto_audition: e.target.checked } });
+    toast(`Auto-Audition on Click: ${e.target.checked ? "ON" : "OFF"}`);
+  };
+
+  document.getElementById("btn-usb-select-slot").onclick = async () => {
+    const hwSlotSel = document.getElementById("usb-hw-slot-select");
+    const rawSlot = !hwSlotSel.classList.contains("hidden")
+      ? hwSlotSel.value
+      : document.getElementById("usb-hw-slot").value;
+    const slot = Math.max(1, Math.min(200, Number(rawSlot) || 1));
+    try {
+      const res = await api("/api/usb/select-slot", { method: "POST", body: { slot, pull: true } });
+      const name = res.preset?.name || `P${String(slot).padStart(3, "0")}`;
+      toast(`Loaded GE200 P${String(slot).padStart(3, "0")}: ${name}`);
+    } catch (e) {
+      toast(`Switch failed: ${e.message}`);
+    }
+  };
+
+  document.getElementById("btn-usb-pull").onclick = async () => {
+    try {
+      const res = await api("/api/usb/pull", { method: "POST" });
+      const verb = res.updated ? "Updated" : "Pulled";
+      toast(`${verb} P${String(res.hw_slot).padStart(3, "0")} "${res.preset.data.name}" from GE200!`);
+    } catch (e) {
+      toast(`Pull failed: ${e.message}`);
+    }
+  };
+
+  // Sidebar Bulk Select & Delete
+  document.getElementById("btn-toggle-select-mode").onclick = () => {
+    state.selectMode = !state.selectMode;
+    if (!state.selectMode) state.selectedIds.clear();
+    renderSidebar();
+  };
+
+  document.getElementById("btn-bulk-all").onclick = () => {
+    for (const p of getFilteredPresets()) state.selectedIds.add(p.id);
+    renderSidebar();
+  };
+
+  document.getElementById("btn-bulk-none").onclick = () => {
+    state.selectedIds.clear();
+    renderSidebar();
+  };
+
+  document.getElementById("btn-bulk-delete").onclick = async () => {
+    const ids = Array.from(state.selectedIds);
+    if (ids.length === 0) return;
+    if (!confirm(`Delete ${ids.length} selected preset(s)?`)) return;
+    await api("/api/presets/bulk-delete", { method: "POST", body: { ids } });
+    state.selectedIds.clear();
+    state.selectMode = false;
+    toast(`Deleted ${ids.length} preset(s)`);
+  };
+
+  document.getElementById("btn-usb-push").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    try {
+      await api(`/api/usb/push/${p.id}`, { method: "POST", body: { full_push: true } });
+      toast(`Pushed "${p.data.name}" live to GE200!`);
+    } catch (e) {
+      toast(`Push failed: ${e.message}`);
+    }
+  };
+
+  document.getElementById("btn-usb-save-hw").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    const slotStr = `P${String(p.slot).padStart(3, "0")}`;
+    if (!confirm(`Permanently save "${p.data.name}" to GE200 hardware slot ${slotStr}?`)) return;
+    try {
+      await api(`/api/usb/save-to-hardware/${p.id}`, { method: "POST", body: { slot: p.slot } });
+      toast(`Saved "${p.data.name}" to GE200 ${slotStr}!`);
+    } catch (e) {
+      toast(`Hardware save failed: ${e.message}`);
+    }
+  };
+
+  document.getElementById("btn-sync-hw-irs").onclick = async () => {
+    try {
+      const res = await api("/api/usb/sync-ir-names", { method: "POST" });
+      renderRigModal();
+      toast(`Synced ${res.updated_slots.length} User IR slot(s) from GE200`);
+    } catch (e) {
+      toast(`IR sync failed: ${e.message}`);
+    }
+  };
+
+  // Topbar Rig selectors
+  document.getElementById("active-guitar-select").onchange = async (e) => {
+    await api("/api/settings", { method: "PATCH", body: { active_guitar_profile_id: e.target.value } });
+    toast("Active guitar profile updated for AI");
+  };
+  document.getElementById("active-output-select").onchange = async (e) => {
+    await api("/api/settings", { method: "PATCH", body: { active_output_profile_id: e.target.value } });
+    toast("Active output profile updated for AI");
+  };
+
+  // Undo / Redo
+  document.getElementById("btn-undo").onclick = async () => {
+    const p = activePreset();
+    if (p) await api(`/api/presets/${p.id}/undo`, { method: "POST" });
+  };
+  document.getElementById("btn-redo").onclick = async () => {
+    const p = activePreset();
+    if (p) await api(`/api/presets/${p.id}/redo`, { method: "POST" });
+  };
+
+  // Keyboard Undo/Redo
+  window.addEventListener("keydown", async (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
+      e.preventDefault();
+      const p = activePreset();
+      if (!p) return;
+      if (e.shiftKey) await api(`/api/presets/${p.id}/redo`, { method: "POST" });
+      else await api(`/api/presets/${p.id}/undo`, { method: "POST" });
+    }
+  });
+
+  // A/B Compare
+  document.getElementById("btn-ab-save-a").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    await api(`/api/presets/${p.id}/ab/A/save`, { method: "POST" });
+    toast("Stored snapshot A");
+  };
+  document.getElementById("btn-ab-save-b").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    await api(`/api/presets/${p.id}/ab/B/save`, { method: "POST" });
+    toast("Stored snapshot B");
+  };
+  document.getElementById("btn-ab-load-a").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    await api(`/api/presets/${p.id}/ab/A/recall`, { method: "POST" });
+    toast("Recalled snapshot A");
+  };
+  document.getElementById("btn-ab-load-b").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    await api(`/api/presets/${p.id}/ab/B/recall`, { method: "POST" });
+    toast("Recalled snapshot B");
+  };
+
+  // Import / Export .mo
+  const fileInput = document.getElementById("file-import-mo");
+  document.getElementById("btn-import-mo").onclick = () => fileInput.click();
+  fileInput.onchange = () => {
+    importMoFiles(fileInput.files);
+    fileInput.value = "";
+  };
+
+  document.getElementById("btn-export-mo").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    await api(`/api/presets/${p.id}/export-to-disk`, { method: "POST" });
+    window.location.href = `/api/presets/${p.id}/export.mo`;
+    toast(`Exported P${String(p.slot).padStart(3, "0")}-${p.data.name}.mo`);
+  };
+
+  // Dropzone
+  const dz = document.getElementById("mo-dropzone");
+  dz.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dz.classList.add("drag-over");
+  });
+  dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
+  dz.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dz.classList.remove("drag-over");
+    importMoFiles(e.dataTransfer.files);
+  });
+
+  // Library search & new/dup/del
+  document.getElementById("library-search").oninput = (e) => {
+    state.searchQuery = e.target.value;
+    renderSidebar();
+  };
+
+  document.getElementById("btn-new-preset").onclick = async () => {
+    const usedSlots = new Set(state.presets.map((p) => p.slot));
+    let nextSlot = 151;
+    while (usedSlots.has(nextSlot) && nextSlot < 200) nextSlot++;
+    await api("/api/presets", { method: "POST", body: { name: "NEW TONE", slot: nextSlot } });
+    toast(`Created preset at slot P${String(nextSlot).padStart(3, "0")}`);
+  };
+
+  document.getElementById("btn-dup-preset").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    await api(`/api/presets/${p.id}/duplicate`, { method: "POST", body: {} });
+    toast("Preset duplicated");
+  };
+
+  document.getElementById("btn-del-preset").onclick = async () => {
+    const p = activePreset();
+    if (!p) return;
+    if (!confirm(`Delete preset "${p.data.name}"?`)) return;
+    await api(`/api/presets/${p.id}`, { method: "DELETE" });
+    toast("Preset deleted");
+  };
+
+  // Patch Strip inputs
+  document.getElementById("preset-slot").onchange = (e) => {
+    const slot = Math.max(1, Math.min(200, Number(e.target.value) || 151));
+    patchActivePreset({ slot }, true);
+  };
+  document.getElementById("preset-name").onchange = (e) => {
+    const name = e.target.value.trim().toUpperCase().slice(0, 14) || "UNTITLED";
+    patchActivePreset({ data: { name } }, true);
+  };
+  document.getElementById("preset-vol-slider").oninput = (e) => {
+    const v = Number(e.target.value);
+    document.getElementById("preset-vol-val").textContent = v;
+    patchActivePreset({ data: { preset_vol: v } }, false);
+  };
+  document.getElementById("preset-bpm").onchange = (e) => {
+    const bpm = Math.max(40, Math.min(260, Number(e.target.value) || 120));
+    patchActivePreset({ data: { bpm } }, true);
+  };
+  document.getElementById("btn-tap-tempo").onclick = () => {
+    const now = performance.now();
+    const taps = state.tapTimestamps.filter((t) => now - t < 2500);
+    taps.push(now);
+    state.tapTimestamps = taps.slice(-5);
+    if (state.tapTimestamps.length >= 2) {
+      let sum = 0;
+      for (let i = 1; i < state.tapTimestamps.length; i++) {
+        sum += state.tapTimestamps[i] - state.tapTimestamps[i - 1];
+      }
+      const avgMs = sum / (state.tapTimestamps.length - 1);
+      const bpm = Math.max(40, Math.min(260, Math.round(60000 / avgMs)));
+      document.getElementById("preset-bpm").value = bpm;
+      patchActivePreset({ data: { bpm } }, true);
+    }
+  };
+  document.getElementById("toggle-auto-export").onchange = async (e) => {
+    await api("/api/settings", { method: "PATCH", body: { auto_export_mo: e.target.checked } });
+  };
+
+  // Metadata fields
+  const bindMeta = (id, key, transform = (v) => v) => {
+    document.getElementById(id).onchange = (e) => {
+      patchActivePreset({ [key]: transform(e.target.value) }, true);
+    };
+  };
+  bindMeta("meta-artist", "artist", (v) => v.trim());
+  bindMeta("meta-song", "song", (v) => v.trim());
+  bindMeta("meta-section", "section");
+  bindMeta("meta-song-set", "song_set", (v) => v.trim());
+  bindMeta("meta-tags", "tags", (v) => v.split(",").map((t) => t.trim()).filter(Boolean));
+  bindMeta("meta-ai-notes", "ai_notes");
+
+  // Rig Modal
+  const modal = document.getElementById("rig-modal");
+  document.getElementById("btn-rig-modal").onclick = () => {
+    renderRigModal();
+    modal.classList.remove("hidden");
+  };
+  document.getElementById("btn-close-rig-modal").onclick = () => modal.classList.add("hidden");
+  modal.onclick = (e) => {
+    if (e.target === modal) modal.classList.add("hidden");
+  };
+
+  document.querySelectorAll(".modal-tab").forEach((tab) => {
+    tab.onclick = () => {
+      document.querySelectorAll(".modal-tab").forEach((t) => t.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      tab.classList.add("active");
+      document.getElementById(`tab-${tab.dataset.tab}`).classList.add("active");
+    };
+  });
+
+  document.getElementById("form-add-guitar").onsubmit = async (e) => {
+    e.preventDefault();
+    const name = document.getElementById("new-gtr-name").value.trim();
+    const pickups = document.getElementById("new-gtr-pickups").value.trim();
+    const tuning = document.getElementById("new-gtr-tuning").value.trim();
+    const scale_notes = document.getElementById("new-gtr-notes").value.trim();
+    const id = "gtr-" + Date.now().toString(36);
+    await api("/api/profiles/guitar", { method: "POST", body: { id, name, pickups, tuning, scale_notes } });
+    e.target.reset();
+    renderRigModal();
+    toast(`Added guitar profile: ${name}`);
+  };
+
+  document.getElementById("form-add-output").onsubmit = async (e) => {
+    e.preventDefault();
+    const name = document.getElementById("new-out-name").value.trim();
+    const mode = document.getElementById("new-out-mode").value;
+    const cab_sim_enabled = document.getElementById("new-out-cab").checked;
+    const notes = document.getElementById("new-out-notes").value.trim();
+    const id = "out-" + Date.now().toString(36);
+    await api("/api/profiles/output", { method: "POST", body: { id, name, mode, cab_sim_enabled, notes } });
+    e.target.reset();
+    renderRigModal();
+    toast(`Added output profile: ${name}`);
+  };
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// ---------------------------------------------------------------------------
+// Boot
+// ---------------------------------------------------------------------------
+async function init() {
+  wireEvents();
+  const [catalog, initialState] = await Promise.all([api("/api/catalog"), api("/api/state")]);
+  state.catalog = catalog;
+  applyServerState(initialState);
+  connectWebSocket();
+}
+
+init().catch((err) => {
+  console.error(err);
+  toast(`Failed to boot Studio UI: ${err.message}`);
+});

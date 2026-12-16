@@ -1,0 +1,10 @@
+{
+  "name": "ai-mooer",
+  "displayName": "AI-Mooer GE200 Studio",
+  "description": "Mooer GE200 (V2.0.3) AI tone engineer with live WebSocket Studio UI sync and verified .mo preset export.",
+  "suggestedPrompts": [
+    "Dial in Pink Floyd — Comfortably Numb solo tone for my active guitar",
+    "Build a Metallica — Master of Puppets thrash rhythm tone with CTRL solo boost",
+    "Make my current preset warmer with slightly less gain and wider stereo delay"
+  ]
+}

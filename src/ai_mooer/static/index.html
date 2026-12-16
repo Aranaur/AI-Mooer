@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-Mooer — GE200 Tone Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-logo">
+          <span class="brand-mark">GE</span>
+          <div class="brand-text">
+            <h1>AI-MOOER <span class="badge-fw">GE200 V2.0.3</span></h1>
+            <p class="subtitle">AI Tone Studio &amp; Signal Workbench</p>
+          </div>
+        </div>
+        <div class="status-pills">
+          <span id="ws-status" class="status-pill status-connecting" title="Live sync with Antigravity MCP">
+            <span class="dot"></span> Connecting…
+          </span>
+          <button id="btn-usb-toggle" class="status-pill status-usb-btn" title="Connect directly to Mooer GE200 over USB HID (quit Mooer Studio first)">
+            <span class="dot"></span> <span id="usb-btn-text">Connect USB</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="rig-quickbar">
+        <label class="quick-select">
+          <span>Guitar</span>
+          <select id="active-guitar-select"></select>
+        </label>
+        <label class="quick-select">
+          <span>Output</span>
+          <select id="active-output-select"></select>
+        </label>
+        <button id="btn-rig-modal" class="btn btn-ghost" title="Manage Guitar Profiles, Output Profiles & 10 User IR Slots">
+          Rig &amp; User IRs
+        </button>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="btn-group">
+          <button id="btn-undo" class="btn btn-icon" title="Undo (Cmd+Z)" disabled>↶ <span id="undo-count">0</span></button>
+          <button id="btn-redo" class="btn btn-icon" title="Redo (Cmd+Shift+Z)" disabled>↷ <span id="redo-count">0</span></button>
+        </div>
+        <div class="ab-group" title="A/B Tone Comparison">
+          <button id="btn-ab-save-a" class="btn btn-ab" title="Store current tone to A">Save A</button>
+          <button id="btn-ab-load-a" class="btn btn-ab-slot" disabled>A</button>
+          <button id="btn-ab-load-b" class="btn btn-ab-slot" disabled>B</button>
+          <button id="btn-ab-save-b" class="btn btn-ab" title="Store current tone to B">Save B</button>
+        </div>
+        <button id="btn-import-mo" class="btn btn-secondary">Import .mo</button>
+        <input id="file-import-mo" type="file" accept=".mo" multiple hidden />
+        <button id="btn-export-mo" class="btn btn-primary">Export .mo</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Studio Body -->
+    <div class="workspace">
+      <!-- Left Sidebar: Smart Preset Library -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h2>Preset Library</h2>
+          <div class="sidebar-head-actions">
+            <button id="btn-toggle-select-mode" class="btn btn-sm btn-ghost" title="Select multiple presets to delete">Select</button>
+            <button id="btn-new-preset" class="btn btn-sm btn-primary">+ New</button>
+          </div>
+        </div>
+
+        <div id="bulk-bar" class="bulk-bar hidden">
+          <div class="bulk-bar-left">
+            <button id="btn-bulk-all" class="btn btn-xs btn-ghost">All</button>
+            <button id="btn-bulk-none" class="btn btn-xs btn-ghost">Clear</button>
+          </div>
+          <button id="btn-bulk-delete" class="btn btn-xs btn-danger" disabled>Delete (0)</button>
+        </div>
+
+        <div class="search-box">
+          <input id="library-search" type="search" placeholder="Search song, artist, amp, tag…" />
+        </div>
+
+        <div id="tag-filter-bar" class="tag-filter-bar"></div>
+
+        <div id="preset-list" class="preset-list"></div>
+
+        <div id="mo-dropzone" class="dropzone">
+          Drop <code>.mo</code> files here to import
+        </div>
+      </aside>
+
+      <!-- Center Main Workbench -->
+      <main class="workbench">
+        <!-- Live USB Hardware Control Strip (shown when GE200 USB is connected) -->
+        <section id="usb-live-bar" class="usb-live-bar card hidden">
+          <div class="usb-bar-left">
+            <span id="usb-live-badge" class="usb-live-badge"><span class="dot"></span> GE200 LIVE</span>
+            <label class="global-control" title="Send knob tweaks, block toggles & AI edits straight to GE200 in real time">
+              <span class="gc-label">LIVE EDITS</span>
+              <label class="switch-mini">
+                <input id="toggle-usb-live-sync" type="checkbox" checked />
+                <span class="slider-mini"></span>
+              </label>
+            </label>
+            <label class="global-control" title="Automatically push a preset to GE200 when you click it in the sidebar">
+              <span class="gc-label">AUTO-AUDITION</span>
+              <label class="switch-mini">
+                <input id="toggle-usb-auto-audition" type="checkbox" />
+                <span class="slider-mini"></span>
+              </label>
+            </label>
+            <div class="usb-slot-jump">
+              <span class="gc-label">HW SLOT</span>
+              <select id="usb-hw-slot-select" class="usb-hw-slot-select hidden" title="Pick any preset slot on your GE200"></select>
+              <input id="usb-hw-slot" type="number" min="1" max="200" value="151" />
+              <button id="btn-usb-select-slot" class="btn btn-xs btn-secondary" title="Switch physical GE200 to this slot and load it into Studio">Switch &amp; Pull</button>
+            </div>
+          </div>
+          <div class="usb-bar-actions">
+            <button id="btn-usb-pull" class="btn btn-xs btn-secondary" title="Read the active preset currently on GE200 into Studio">Pull from GE200</button>
+            <button id="btn-usb-push" class="btn btn-xs btn-secondary" title="Push current preset to GE200 live RAM for auditioning">Push Live</button>
+            <button id="btn-usb-save-hw" class="btn btn-xs btn-primary" title="Permanently save this preset into GE200 flash slot">Save to GE200 Slot</button>
+          </div>
+        </section>
+
+        <!-- Preset Patch Strip -->
+        <section class="patch-strip card">
+          <div class="patch-identity">
+            <label class="slot-input-wrap" title="GE200 Preset Slot (1–200)">
+              <span>P</span>
+              <input id="preset-slot" type="number" min="1" max="200" value="151" />
+            </label>
+            <input id="preset-name" class="patch-name-input" type="text" maxlength="14" placeholder="PRESET NAME" />
+            <div class="patch-actions-mini">
+              <button id="btn-dup-preset" class="btn btn-xs btn-ghost" title="Duplicate preset">Duplicate</button>
+              <button id="btn-del-preset" class="btn btn-xs btn-danger-ghost" title="Delete preset">Delete</button>
+            </div>
+          </div>
+
+          <div class="patch-globals">
+            <div class="global-control">
+              <span class="gc-label">PATCH VOL</span>
+              <input id="preset-vol-slider" type="range" min="0" max="100" value="100" />
+              <span id="preset-vol-val" class="gc-val">100</span>
+            </div>
+            <div class="global-control bpm-control">
+              <span class="gc-label">BPM</span>
+              <input id="preset-bpm" type="number" min="40" max="260" value="120" />
+              <button id="btn-tap-tempo" class="btn btn-xs btn-secondary" title="Click rhythmically to tap BPM">TAP</button>
+            </div>
+            <div class="global-control">
+              <span class="gc-label">AUTO .MO</span>
+              <label class="switch-mini" title="Automatically write .mo to exports/ on every edit">
+                <input id="toggle-auto-export" type="checkbox" checked />
+                <span class="slider-mini"></span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <!-- Visual Drag-and-Drop 9-Block Signal Chain -->
+        <section class="chain-section card">
+          <div class="section-head">
+            <div class="section-title-row">
+              <h3>Signal Chain</h3>
+              <span class="hint">Drag blocks to reorder • Click LED to bypass • Click tile to edit</span>
+            </div>
+            <div id="cab-output-warning" class="output-banner hidden">
+              Output profile has CAB SIM OFF (Guitar Amp FX Return)
+            </div>
+          </div>
+          <div class="chain-track-wrap">
+            <div class="chain-endpoint">IN</div>
+            <div id="signal-chain" class="signal-chain"></div>
+            <div class="chain-endpoint">OUT</div>
+          </div>
+        </section>
+
+        <!-- Focused Block Editor -->
+        <section id="block-editor" class="block-editor card">
+          <div class="editor-header">
+            <div class="editor-title-group">
+              <span id="editor-block-pill" class="block-pill">AMP</span>
+              <label class="power-toggle" title="Enable / Bypass this block">
+                <input id="editor-block-enabled" type="checkbox" />
+                <span class="power-track"><span class="power-thumb"></span></span>
+                <span id="editor-block-state-text" class="power-label">ON</span>
+              </label>
+              <div class="model-picker-wrap">
+                <select id="editor-model-select" class="model-select"></select>
+              </div>
+            </div>
+            <div id="editor-extra-actions" class="editor-extra-actions"></div>
+          </div>
+
+          <div id="editor-model-info" class="model-info-bar">
+            <span id="model-prototype" class="model-prototype"></span>
+            <span class="sep">•</span>
+            <span id="model-character" class="model-character"></span>
+            <div id="model-tags" class="model-tags"></div>
+          </div>
+
+          <!-- Interactive EQ Curve (shown only when EQ block is selected) -->
+          <div id="eq-visualizer-wrap" class="eq-visualizer-wrap hidden">
+            <svg id="eq-curve-svg" viewBox="0 0 720 170" preserveAspectRatio="none"></svg>
+          </div>
+
+          <!-- Knobs & Controls Grid -->
+          <div id="editor-controls" class="controls-grid"></div>
+        </section>
+
+        <!-- Bottom Grid: Performance (CTRL/EXP) + AI Tone Notes & Metadata -->
+        <div class="bottom-grid">
+          <section class="card perf-card">
+            <div class="section-head">
+              <h3>Performance: CTRL / TAP &amp; EXP</h3>
+              <div class="segmented" id="ctrl-mode-toggle">
+                <button data-mode="ctrl" class="seg-btn active">CTRL Mode</button>
+                <button data-mode="tap" class="seg-btn">TAP Tempo</button>
+              </div>
+            </div>
+
+            <div class="perf-subblock">
+              <div class="sub-label">CTRL Footswitch Toggles</div>
+              <div id="ctrl-targets-grid" class="ctrl-targets-grid"></div>
+            </div>
+
+            <div class="exp-grid">
+              <div class="exp-box">
+                <div class="sub-label">EXP 1 Target</div>
+                <div class="exp-row">
+                  <select id="exp1-module"></select>
+                  <select id="exp1-param"></select>
+                </div>
+              </div>
+              <div class="exp-box">
+                <div class="sub-label">EXP 2 Target</div>
+                <div class="exp-row">
+                  <select id="exp2-module"></select>
+                  <select id="exp2-param"></select>
+                </div>
+              </div>
+              <div class="exp-box">
+                <div class="sub-label">EXP Volume Position</div>
+                <select id="exp-vol-pos">
+                  <option value="0">PRE (Before Chain)</option>
+                  <option value="1">POST (End of Chain)</option>
+                </select>
+              </div>
+            </div>
+          </section>
+
+          <section class="card ai-notes-card">
+            <div class="section-head">
+              <h3>Song Metadata &amp; AI Tone Notes</h3>
+              <span class="mcp-chip">Antigravity MCP Synced</span>
+            </div>
+
+            <div class="meta-grid">
+              <label>
+                <span>Artist</span>
+                <input id="meta-artist" type="text" placeholder="e.g. Metallica, Pink Floyd" />
+              </label>
+              <label>
+                <span>Song</span>
+                <input id="meta-song" type="text" placeholder="e.g. Master of Puppets" />
+              </label>
+              <label>
+                <span>Section</span>
+                <select id="meta-section">
+                  <option value="Full">Full (CTRL/EXP)</option>
+                  <option value="Clean">Clean</option>
+                  <option value="Rhythm">Rhythm</option>
+                  <option value="Lead">Lead</option>
+                  <option value="Solo">Solo</option>
+                  <option value="Ambient">Ambient</option>
+                </select>
+              </label>
+              <label>
+                <span>Song Set</span>
+                <input id="meta-song-set" type="text" placeholder="Optional group name" />
+              </label>
+            </div>
+
+            <label class="meta-full">
+              <span>Tags (comma-separated)</span>
+              <input id="meta-tags" type="text" placeholder="thrash, 80s, mesa, high-gain" />
+            </label>
+
+            <label class="meta-full">
+              <span>AI Engineering Notes</span>
+              <textarea id="meta-ai-notes" rows="4" placeholder="Ask Antigravity IDE for any song tone — its rig research, block choices, and CTRL/EXP tips appear here live."></textarea>
+            </label>
+
+            <div id="rig-sources-wrap" class="rig-sources hidden">
+              <span class="sub-label">Researched Rig References</span>
+              <div id="rig-sources-list" class="rig-sources-list"></div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Rig Profiles & User IR 1..10 Modal -->
+  <div id="rig-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2>Rig Setup &amp; Custom User IR Registry</h2>
+        <button id="btn-close-rig-modal" class="btn btn-icon">✕</button>
+      </div>
+      <div class="modal-tabs">
+        <button class="modal-tab active" data-tab="guitars">Guitar Profiles</button>
+        <button class="modal-tab" data-tab="outputs">Output Profiles</button>
+        <button class="modal-tab" data-tab="irs">User IR Slots (1–10)</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="tab-guitars" class="tab-panel active">
+          <div id="guitar-profiles-list" class="profile-list"></div>
+          <form id="form-add-guitar" class="inline-form">
+            <h4>Add Guitar Profile</h4>
+            <div class="form-row">
+              <input id="new-gtr-name" type="text" placeholder="Name (e.g. Les Paul Standard)" required />
+              <input id="new-gtr-pickups" type="text" placeholder="Pickups (e.g. PAF Humbuckers)" required />
+              <input id="new-gtr-tuning" type="text" placeholder="Tuning (e.g. Eb Standard)" value="E Standard" required />
+            </div>
+            <input id="new-gtr-notes" type="text" placeholder="Tone notes for AI (optional)" />
+            <button type="submit" class="btn btn-sm btn-primary">Add Guitar</button>
+          </form>
+        </div>
+
+        <div id="tab-outputs" class="tab-panel">
+          <div id="output-profiles-list" class="profile-list"></div>
+          <form id="form-add-output" class="inline-form">
+            <h4>Add Output Profile</h4>
+            <div class="form-row">
+              <input id="new-out-name" type="text" placeholder="Name (e.g. Marshall 4x12 FX Return)" required />
+              <select id="new-out-mode">
+                <option value="headphones">Headphones</option>
+                <option value="monitors">Studio Monitors</option>
+                <option value="frfr">FRFR Speaker</option>
+                <option value="amp_fx_return">Amp FX Return</option>
+                <option value="amp_front">Amp Front Input</option>
+              </select>
+              <label class="checkbox-inline">
+                <input id="new-out-cab" type="checkbox" checked /> CAB Sim ON
+              </label>
+            </div>
+            <input id="new-out-notes" type="text" placeholder="Output notes for AI (optional)" />
+            <button type="submit" class="btn btn-sm btn-primary">Add Output</button>
+          </form>
+        </div>
+
+        <div id="tab-irs" class="tab-panel">
+          <div class="ir-modal-head">
+            <p class="modal-hint">
+              Register the custom 3rd-party Impulse Responses loaded on your GE200 (slots <strong>IR-1</strong> through <strong>IR-10</strong>). Antigravity AI will prioritize matching User IRs automatically.
+            </p>
+            <button id="btn-sync-hw-irs" class="btn btn-sm btn-secondary hidden" title="Populate empty slots from names read over USB HID">
+              Read IR Names from GE200 USB
+            </button>
+          </div>
+          <div id="user-irs-grid" class="user-irs-grid"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
