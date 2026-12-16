@@ -302,7 +302,7 @@ DS_MODELS: tuple[GearModel, ...] = (
 )
 
 # ---------------------------------------------------------------------------
-# 3. AMP (IDs 1..55 — EXACT order from Mooer Studio GE200 V2.0.3)
+# 3. AMP (IDs 1..55 Stock + 56..65 User AMP 1..10 — EXACT GE200 V2.0.x order)
 # ---------------------------------------------------------------------------
 AMP_MODELS: tuple[GearModel, ...] = (
     GearModel(1, "65 US DX", "Fender '65 Deluxe Reverb", "Glassy American clean with warm natural edge-of-breakup.", ("clean", "fender", "blues", "indie"), _AMP_PARAMS),
@@ -360,6 +360,17 @@ AMP_MODELS: tuple[GearModel, ...] = (
     GearModel(53, "ACOUSTIC 1", "Acoustic Sim (Bright Dreadnought)", "Crisp acoustic guitar simulation for electric guitar.", ("acoustic", "clean"), _AMP_PARAMS),
     GearModel(54, "ACOUSTIC 2", "Acoustic Sim (Warm Jumbo)", "Full-bodied, warm acoustic guitar simulation.", ("acoustic", "clean", "warm"), _AMP_PARAMS),
     GearModel(55, "ACOUSTIC 3", "Acoustic Sim (Piezo/Studio)", "Balanced studio acoustic preamp voice.", ("acoustic", "clean", "studio"), _AMP_PARAMS),
+    *(
+        GearModel(
+            55 + slot,
+            f"AMP-{slot}",
+            f"User AMP Slot {slot}",
+            "Custom 3rd-party GE200 AMP / Tone Capture slot.",
+            ("user-amp", "custom-amp"),
+            _AMP_PARAMS,
+        )
+        for slot in range(1, 11)
+    ),
 )
 
 # ---------------------------------------------------------------------------

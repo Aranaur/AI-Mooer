@@ -61,42 +61,68 @@ def _local_store_and_adapter() -> tuple[LibraryStore, FileDeviceAdapter]:
     return store, FileDeviceAdapter(exp)
 
 
-def _annotate_preset(rec: dict[str, Any]) -> dict[str, Any]:
+def _annotate_preset(rec: dict[str, Any], rig_ctx: dict[str, Any] | None = None) -> dict[str, Any]:
     """Attach human-readable GE200 model codes and real-world prototype names to a preset dict."""
     annotated = dict(rec)
     data = rec.get("data", {})
     blocks = data.get("blocks", {})
+    user_amps_by_id = {
+        int(a["model_id"]): a
+        for a in (rig_ctx or {}).get("populated_user_amps", [])
+        if "model_id" in a
+    }
+    user_irs_by_id = {
+        int(ir["model_id"]): ir
+        for ir in (rig_ctx or {}).get("populated_user_irs", [])
+        if "model_id" in ir
+    }
     summary_blocks: dict[str, Any] = {}
     for b in BLOCK_DEFS:
         blk = blocks.get(b.key, {})
-        m = get_model(b.key, int(blk.get("model", 1)))
+        model_id = int(blk.get("model", 1))
+        m = get_model(b.key, model_id)
+        code = m.code if m else f"ID {model_id}"
+        proto = m.prototype if m else "Unknown"
+        if b.key == "amp" and model_id in user_amps_by_id:
+            ua = user_amps_by_id[model_id]
+            code = ua.get("name") or code
+            proto = ua.get("prototype") or f"User AMP Slot {ua['slot']}: {code}"
+        elif b.key == "cab" and model_id in user_irs_by_id:
+            ui = user_irs_by_id[model_id]
+            code = ui.get("name") or code
+            proto = ui.get("speaker") or f"User IR Slot {ui['slot']}: {code}"
         summary_blocks[b.key] = {
             **blk,
-            "code": m.code if m else f"ID {blk.get('model')}",
-            "prototype": m.prototype if m else "Unknown",
+            "code": code,
+            "prototype": proto,
         }
     annotated["readable_blocks"] = summary_blocks
     return annotated
 
 
+def _current_rig_context() -> dict[str, Any]:
+    live = _studio_request("GET", "/api/rig-context")
+    if isinstance(live, dict):
+        return live
+    store, _ = _local_store_and_adapter()
+    return store.get_active_rig_context()
+
+
 mcp = _MCPServer(
     "ai-mooer-ge200",
     instructions=(
-        "Mooer GE200 (V2.0.3) Tone Engineer MCP Server. Always inspect get_rig_context() first "
+        "Mooer GE200 (V2.0.x) Tone Engineer MCP Server. Always inspect get_rig_context() first "
         "to respect the guitarist's active guitar pickups/tuning, output mode (CAB ON vs OFF), "
-        "and custom User IR slots 1-10. Use search_ge200_gear() to pick exact GE200 model IDs."
+        "custom User AMP slots 1-10 (amp model IDs 56-65), and custom User IR slots 1-10 (cab model IDs 27-36). "
+        "Use search_ge200_gear() to pick exact GE200 model IDs."
     ),
 )
 
 
 @mcp.tool()
 def get_rig_context() -> str:
-    """Return the user's active guitar profile, output profile (CAB ON/OFF), and custom User IR slots 1-10."""
-    live = _studio_request("GET", "/api/rig-context")
-    if live is not None:
-        return json.dumps(live, indent=2, ensure_ascii=False)
-    store, _ = _local_store_and_adapter()
-    return json.dumps(store.get_active_rig_context(), indent=2, ensure_ascii=False)
+    """Return active guitar profile, output profile (CAB ON/OFF), User AMP slots 1-10 (IDs 56-65), and User IR slots 1-10 (IDs 27-36)."""
+    return json.dumps(_current_rig_context(), indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -170,17 +196,18 @@ def list_presets(query: str = "", tag: str = "") -> str:
 @mcp.tool()
 def get_active_preset() -> str:
     """Get the currently active preset in AI-Mooer Studio with human-readable model names."""
+    rig_ctx = _current_rig_context()
     live = _studio_request("GET", "/api/state")
     if live and isinstance(live, dict):
         active_id = live.get("active_preset_id")
         for p in live.get("presets", []):
             if p["id"] == active_id:
-                return json.dumps(_annotate_preset(p), indent=2, ensure_ascii=False)
+                return json.dumps(_annotate_preset(p, rig_ctx), indent=2, ensure_ascii=False)
     store, _ = _local_store_and_adapter()
     active = store.get_active_preset()
     if not active:
         return json.dumps({"error": "No presets in library"})
-    return json.dumps(_annotate_preset(active.model_dump()), indent=2, ensure_ascii=False)
+    return json.dumps(_annotate_preset(active.model_dump(), rig_ctx), indent=2, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -213,6 +240,7 @@ def create_tone_preset(
                 Each value: {"model": int, "enabled": bool, "params": [p1,p2,p3,p4,p5,p6]}.
                 Note: EQ graphic bands are stored 0..24 where 12 = 0dB (0 = -12dB, 24 = +12dB).
                 CAB params: [mic(1..10), center(0..100), distance(0..100), tube(0..4), 0, 0].
+                User AMP 1..10 uses amp model IDs 56..65.
                 User IR 1..10 uses cab model IDs 27..36.
         slot: GE200 preset slot number (1..200).
         preset_vol: Patch volume 0..100.
@@ -274,6 +302,7 @@ def create_tone_preset(
         "activate": True,
     }
 
+    rig_ctx = _current_rig_context()
     live = _studio_request("POST", "/api/presets", payload)
     if live and isinstance(live, dict):
         return json.dumps(
@@ -281,7 +310,7 @@ def create_tone_preset(
                 "synced_live_ui": True,
                 "synced_usb_hardware": bool(live.get("usb_synced", False)),
                 "exported_path": live.get("exported_path"),
-                "preset": _annotate_preset(live["preset"]),
+                "preset": _annotate_preset(live["preset"], rig_ctx),
             },
             indent=2,
             ensure_ascii=False,
@@ -294,7 +323,7 @@ def create_tone_preset(
         {
             "synced_live_ui": False,
             "exported_path": str(out_path),
-            "preset": _annotate_preset(rec.model_dump()),
+            "preset": _annotate_preset(rec.model_dump(), rig_ctx),
         },
         indent=2,
         ensure_ascii=False,
@@ -363,6 +392,7 @@ def tweak_active_preset(
     if tags is not None:
         patch["tags"] = tags
 
+    rig_ctx = _current_rig_context()
     live = _studio_request("PATCH", f"/api/presets/{target_id}", patch)
     if live and isinstance(live, dict):
         return json.dumps(
@@ -370,7 +400,7 @@ def tweak_active_preset(
                 "synced_live_ui": True,
                 "synced_usb_hardware": bool(live.get("usb_synced", False)),
                 "exported_path": live.get("exported_path"),
-                "preset": _annotate_preset(live["preset"]),
+                "preset": _annotate_preset(live["preset"], rig_ctx),
             },
             indent=2,
             ensure_ascii=False,
@@ -383,7 +413,7 @@ def tweak_active_preset(
         {
             "synced_live_ui": False,
             "exported_path": str(out_path),
-            "preset": _annotate_preset(rec.model_dump()),
+            "preset": _annotate_preset(rec.model_dump(), rig_ctx),
         },
         indent=2,
         ensure_ascii=False,
@@ -448,7 +478,7 @@ def pull_from_ge200() -> str:
             resp = client.post(f"{STUDIO_URL}/api/usb/pull")
             data = resp.json()
             if resp.status_code < 400 and "preset" in data:
-                data["preset"] = _annotate_preset(data["preset"])
+                data["preset"] = _annotate_preset(data["preset"], _current_rig_context())
             return json.dumps(data, indent=2, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": f"Pull failed: {exc}"})

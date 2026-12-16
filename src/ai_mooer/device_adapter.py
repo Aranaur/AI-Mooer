@@ -27,6 +27,7 @@ from .usb_protocol import (
     CMD_PRESET_SYNC,
     CMD_PRESET_VOL,
     CMD_SAVE_PRESET,
+    CMD_USER_AMP_NAMES,
     GE200_PID,
     GE200_VID,
     HID_REPORT_SIZE,
@@ -48,6 +49,7 @@ from .usb_protocol import (
     decode_rx_ir_names,
     decode_rx_preset_512,
     decode_rx_preset_dump,
+    decode_rx_user_amp_names,
     parse_handshake_reply,
 )
 
@@ -142,6 +144,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         self.hw_active_slot: int | None = None
         self.hw_active_preset: dict[str, Any] | None = None
         self.hw_ir_names: list[dict[str, Any]] = []
+        self.hw_user_amp_names: list[dict[str, Any]] = []
         self.hw_preset_names: dict[int, str] = {}
         self.hw_presets_cache: dict[int, dict[str, Any]] = {}
         self._rx_log: list[str] = []
@@ -149,6 +152,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         self._slot_rx_event = threading.Event()
         self._sync_complete_event = threading.Event()
         self._ir_rx_event = threading.Event()
+        self._amp_names_rx_event = threading.Event()
         atexit.register(self.shutdown)
 
     def start_monitor(self) -> None:
@@ -290,6 +294,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                 for s in sorted(self.hw_preset_names.keys())
             ],
             "hw_ir_names": self.hw_ir_names,
+            "hw_user_amp_names": self.hw_user_amp_names,
             "detected_devices": self.probe_usb_devices(),
             "rx_log": list(self._rx_log[-15:]),
             "last_error": self._last_error,
@@ -392,6 +397,8 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             self.pushed_preset_id = None
             self.hw_active_slot = None
             self.hw_active_preset = None
+            self.hw_ir_names = []
+            self.hw_user_amp_names = []
             self.hw_presets_cache.clear()
             self.hw_preset_names.clear()
             self._rx_log.clear()
@@ -400,6 +407,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             self._slot_rx_event.clear()
             self._sync_complete_event.clear()
             self._ir_rx_event.clear()
+            self._amp_names_rx_event.clear()
 
             # Start background RX reader before sending handshake
             self._rx_thread = threading.Thread(target=self._rx_loop, name="ge200-hid-rx", daemon=True)
@@ -693,6 +701,15 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                     self.on_hardware_event("hw_ir_names", {"ir_names": self.hw_ir_names})
             except Exception as exc:
                 log.warning("Failed to decode RX 0x85 IR names: %s", exc)
+        elif op == CMD_USER_AMP_NAMES and len(frame.payload) >= 10:
+            try:
+                self.hw_user_amp_names = decode_rx_user_amp_names(frame.payload)
+                self._amp_names_rx_event.set()
+                self._log_rx("0xe3 user_amp_names")
+                if self.on_hardware_event:
+                    self.on_hardware_event("hw_user_amp_names", {"user_amp_names": self.hw_user_amp_names})
+            except Exception as exc:
+                log.warning("Failed to decode RX 0xE3 User AMP names: %s", exc)
         elif op in OPCODE_TO_BLOCK or op == CMD_MODULE_ONOFF:
             if self.hw_active_preset is not None:
                 # Ignore firmware TX echoes (e.g. GE200 auto-linked CAB 0x94 after Studio sends AMP 0x93)

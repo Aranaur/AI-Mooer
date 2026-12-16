@@ -17,6 +17,7 @@ from ai_mooer.usb_protocol import (
     CMD_IR_NAMES,
     CMD_PRESET_SYNC,
     CMD_PRESET_VOL,
+    CMD_USER_AMP_NAMES,
     HID_REPORT_SIZE,
     Ge200Frame,
     StreamFrameParser,
@@ -35,6 +36,7 @@ from ai_mooer.usb_protocol import (
     decode_rx_ir_names,
     decode_rx_preset_512,
     decode_rx_preset_dump,
+    decode_rx_user_amp_names,
     encode_frame,
     parse_handshake_reply,
 )
@@ -497,5 +499,39 @@ def test_server_follow_hardware_toggle_and_ws_live_edit(tmp_path: Path):
             active_id = msg["payload"]["active_preset_id"]
             active = next(p for p in msg["payload"]["presets"] if p["id"] == active_id)
             assert active["data"]["blocks"]["amp"]["params"][0] == 84
+
+
+def test_decode_rx_0xE3_user_amp_names_and_auto_sync(tmp_path: Path):
+    raw_amps = bytearray(150)
+    raw_amps[0:15] = b"CALI DUAL 1\x00   "
+    raw_amps[15:30] = b"CALI LS CH1\x00   "
+    raw_amps[30:45] = b"EMPTY          "
+    raw_amps[45:60] = b"\xff" * 15
+    parsed = decode_rx_user_amp_names(bytes(raw_amps))
+    assert len(parsed) == 10
+    assert parsed[0] == {"slot": 1, "name": "CALI DUAL 1"}
+    assert parsed[1] == {"slot": 2, "name": "CALI LS CH1"}
+    assert parsed[2] == {"slot": 3, "name": "EMPTY"}
+    assert parsed[3] == {"slot": 4, "name": ""}
+
+    app = create_app(root_dir=tmp_path)
+    adapter = app.state.adapter
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()  # init
+            adapter._handle_rx_frame(
+                Ge200Frame(CMD_USER_AMP_NAMES, bytes(raw_amps), bytes([CMD_USER_AMP_NAMES]) + bytes(raw_amps))
+            )
+            msg = ws.receive_json()
+            assert msg["payload"]["reason"] == "hw_user_amp_names"
+            assert msg["payload"]["meta"]["updated_slots"] == [1, 2]
+
+        rig = client.get("/api/rig-context").json()
+        # Slot 3 ("EMPTY") and slot 4 (blank) must NOT appear as populated User AMPs
+        assert [(a["slot"], a["model_id"], a["name"]) for a in rig["populated_user_amps"]] == [
+            (1, 56, "CALI DUAL 1"),
+            (2, 57, "CALI LS CH1"),
+        ]
+
 
 

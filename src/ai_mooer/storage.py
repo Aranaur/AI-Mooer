@@ -18,10 +18,13 @@ from .models import (
     OutputProfile,
     PresetData,
     PresetRecord,
+    UserAmpSlot,
     UserIRSlot,
 )
+from .usb_protocol import is_empty_hw_slot_name
 
 LIVE_MIRROR_ID = "hw-live-mirror"
+AUTO_HW_DESC_PREFIX = "Auto-read from Mooer GE200 USB HID"
 
 
 def _now_iso() -> str:
@@ -84,6 +87,10 @@ def _default_user_irs() -> list[UserIRSlot]:
     return [UserIRSlot(slot=i) for i in range(1, 11)]
 
 
+def _default_user_amps() -> list[UserAmpSlot]:
+    return [UserAmpSlot(slot=i) for i in range(1, 11)]
+
+
 class LibraryStore:
     """Thread-safe local JSON store with Undo/Redo stacks and A/B snapshot support."""
 
@@ -98,6 +105,7 @@ class LibraryStore:
         self.guitar_profiles: dict[str, GuitarProfile] = {}
         self.output_profiles: dict[str, OutputProfile] = {}
         self.user_irs: dict[int, UserIRSlot] = {}
+        self.user_amps: dict[int, UserAmpSlot] = {}
         self.settings: AppSettings = AppSettings(export_dir=str(root_dir / "exports"))
 
         # In-memory undo/redo stacks and A/B snapshots per preset_id
@@ -118,6 +126,8 @@ class LibraryStore:
                     self.output_profiles[o.id] = o
                 for ir in _default_user_irs():
                     self.user_irs[ir.slot] = ir
+                for amp in _default_user_amps():
+                    self.user_amps[amp.slot] = amp
 
                 # Auto-import any .mo samples in workspace/samples on first launch
                 samples_dir = self.root_dir / "samples"
@@ -159,6 +169,10 @@ class LibraryStore:
             item["slot"]: UserIRSlot.model_validate(item)
             for item in raw.get("user_irs", [])
         }
+        self.user_amps = {
+            item["slot"]: UserAmpSlot.model_validate(item)
+            for item in raw.get("user_amps", [])
+        }
         if not self.guitar_profiles:
             for g in _default_guitar_profiles():
                 self.guitar_profiles[g.id] = g
@@ -167,6 +181,7 @@ class LibraryStore:
                 self.output_profiles[o.id] = o
         for slot in range(1, 11):
             self.user_irs.setdefault(slot, UserIRSlot(slot=slot))
+            self.user_amps.setdefault(slot, UserAmpSlot(slot=slot))
 
         if "settings" in raw:
             self.settings = AppSettings.model_validate(raw["settings"])
@@ -179,6 +194,7 @@ class LibraryStore:
             "guitar_profiles": [g.model_dump() for g in self.guitar_profiles.values()],
             "output_profiles": [o.model_dump() for o in self.output_profiles.values()],
             "user_irs": [self.user_irs[s].model_dump() for s in sorted(self.user_irs.keys())],
+            "user_amps": [self.user_amps[s].model_dump() for s in sorted(self.user_amps.keys())],
             "settings": self.settings.model_dump(),
         }
         tmp = self.db_path.with_suffix(".tmp")
@@ -643,6 +659,52 @@ class LibraryStore:
             self._save_to_disk()
             return slot_data
 
+    def update_user_amp(self, slot_data: UserAmpSlot) -> UserAmpSlot:
+        with self._lock:
+            self.user_amps[slot_data.slot] = slot_data
+            self._save_to_disk()
+            return slot_data
+
+    def sync_hw_user_names(self, kind: str, items: list[dict[str, Any]]) -> list[int]:
+        """Auto-populate empty or previously auto-synced User IR / User AMP slots from GE200 USB."""
+        updated_slots: list[int] = []
+        with self._lock:
+            registry = self.user_amps if kind == "amp" else self.user_irs
+            for item in items:
+                slot = int(item.get("slot", 0))
+                if not 1 <= slot <= 10:
+                    continue
+                hw_name = str(item.get("name", "")).strip()
+                if is_empty_hw_slot_name(hw_name):
+                    continue
+                existing = registry.get(slot)
+                is_empty_or_auto = (
+                    existing is None
+                    or is_empty_hw_slot_name(existing.name)
+                    or existing.description.startswith(AUTO_HW_DESC_PREFIX)
+                )
+                if is_empty_or_auto and (existing is None or existing.name != hw_name):
+                    if kind == "amp":
+                        registry[slot] = UserAmpSlot(
+                            slot=slot,
+                            name=hw_name,
+                            prototype=existing.prototype if existing else "",
+                            gain_style=existing.gain_style if existing else "",
+                            description=existing.description if (existing and existing.description) else AUTO_HW_DESC_PREFIX,
+                        )
+                    else:
+                        registry[slot] = UserIRSlot(
+                            slot=slot,
+                            name=hw_name,
+                            speaker=existing.speaker if existing else "",
+                            mic=existing.mic if existing else "",
+                            description=existing.description if (existing and existing.description) else AUTO_HW_DESC_PREFIX,
+                        )
+                    updated_slots.append(slot)
+            if updated_slots:
+                self._save_to_disk()
+        return updated_slots
+
     def update_settings(self, patch: dict[str, Any]) -> AppSettings:
         with self._lock:
             merged = self.settings.model_dump()
@@ -652,20 +714,27 @@ class LibraryStore:
             return self.settings
 
     def get_active_rig_context(self) -> dict[str, Any]:
-        """Return active guitar profile, output profile, and populated User IR slots for AI tone matching."""
+        """Return active guitar profile, output profile, populated User IRs (27..36) and User AMPs (56..65)."""
         with self._lock:
             guitar = self.guitar_profiles.get(self.settings.active_guitar_profile_id)
             output = self.output_profiles.get(self.settings.active_output_profile_id)
             populated_irs = [
-                self.user_irs[s].model_dump()
+                {**self.user_irs[s].model_dump(), "model_id": 26 + s}
                 for s in sorted(self.user_irs.keys())
-                if self.user_irs[s].name.strip()
+                if not is_empty_hw_slot_name(self.user_irs[s].name)
+            ]
+            populated_amps = [
+                {**self.user_amps[s].model_dump(), "model_id": 55 + s}
+                for s in sorted(self.user_amps.keys())
+                if not is_empty_hw_slot_name(self.user_amps[s].name)
             ]
             return {
                 "guitar_profile": guitar.model_dump() if guitar else None,
                 "output_profile": output.model_dump() if output else None,
                 "populated_user_irs": populated_irs,
                 "all_user_irs": [self.user_irs[s].model_dump() for s in sorted(self.user_irs.keys())],
+                "populated_user_amps": populated_amps,
+                "all_user_amps": [self.user_amps[s].model_dump() for s in sorted(self.user_amps.keys())],
             }
 
     def full_state(self) -> dict[str, Any]:
@@ -678,6 +747,7 @@ class LibraryStore:
                 "guitar_profiles": [g.model_dump() for g in self.guitar_profiles.values()],
                 "output_profiles": [o.model_dump() for o in self.output_profiles.values()],
                 "user_irs": [self.user_irs[s].model_dump() for s in sorted(self.user_irs.keys())],
+                "user_amps": [self.user_amps[s].model_dump() for s in sorted(self.user_amps.keys())],
                 "settings": self.settings.model_dump(),
                 "history": self.history_counts(active_id) if active_id else {"undo": 0, "redo": 0},
                 "ab": self.ab_status(active_id) if active_id else {"A": False, "B": False},

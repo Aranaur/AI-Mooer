@@ -52,6 +52,7 @@ CMD_SAVE_PRESET = 0xA8
 CMD_PRESET_DUMP = 0xA9
 CMD_REQUEST_STATE = 0xE0
 CMD_PRESET_LIST = 0xE1
+CMD_USER_AMP_NAMES = 0xE3
 
 OPCODE_TO_BLOCK: dict[int, str] = {
     CMD_BLOCK_FX: "fx",
@@ -332,8 +333,14 @@ def decode_rx_preset_512(payload_512: bytes) -> dict[str, Any]:
     return decoded
 
 
-def decode_rx_ir_names(payload: bytes) -> list[dict[str, Any]]:
-    """Decode 10 User IR slot names from GE200 opcode `0x85` (150 bytes = 10 x 15-byte strings)."""
+def is_empty_hw_slot_name(name: str) -> bool:
+    """Return True if a GE200 User IR / User AMP slot name represents an unpopulated slot."""
+    cleaned = name.strip()
+    return not cleaned or cleaned.upper() == "EMPTY"
+
+
+def _decode_rx_10_slot_names(payload: bytes) -> list[dict[str, Any]]:
+    """Decode 10 x 15-byte slot name tables (`0x85` User IRs or `0xE3` User AMPs)."""
     out: list[dict[str, Any]] = []
     stride = 15 if len(payload) >= 150 else max(1, len(payload) // 10)
     for slot in range(1, 11):
@@ -347,6 +354,16 @@ def decode_rx_ir_names(payload: bytes) -> list[dict[str, Any]]:
             name = ""
         out.append({"slot": slot, "name": name})
     return out
+
+
+def decode_rx_ir_names(payload: bytes) -> list[dict[str, Any]]:
+    """Decode 10 User IR slot names from GE200 opcode `0x85` (150 bytes = 10 x 15-byte strings)."""
+    return _decode_rx_10_slot_names(payload)
+
+
+def decode_rx_user_amp_names(payload: bytes) -> list[dict[str, Any]]:
+    """Decode 10 User AMP / Tone Capture slot names from GE200 opcode `0xE3` (150 bytes = 10 x 15-byte strings)."""
+    return _decode_rx_10_slot_names(payload)
 
 
 def decode_rx_preset_dump(payload: bytes) -> tuple[int, dict[str, Any]]:

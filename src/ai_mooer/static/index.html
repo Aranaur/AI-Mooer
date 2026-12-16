@@ -37,8 +37,8 @@
           <span>Output</span>
           <select id="active-output-select"></select>
         </label>
-        <button id="btn-rig-modal" class="btn btn-ghost" title="Manage Guitar Profiles, Output Profiles & 10 User IR Slots">
-          Rig &amp; User IRs
+        <button id="btn-rig-modal" class="btn btn-ghost" title="Manage Guitar Profiles, Output Profiles, 10 User AMP Slots & 10 User IR Slots">
+          Rig, AMPs &amp; IRs
         </button>
       </div>
 
@@ -316,12 +316,13 @@
   <div id="rig-modal" class="modal-backdrop hidden">
     <div class="modal-dialog">
       <div class="modal-header">
-        <h2>Rig Setup &amp; Custom User IR Registry</h2>
+        <h2>Rig Setup, User AMPs &amp; Custom IRs</h2>
         <button id="btn-close-rig-modal" class="btn btn-icon">✕</button>
       </div>
       <div class="modal-tabs">
         <button class="modal-tab active" data-tab="guitars">Guitar Profiles</button>
         <button class="modal-tab" data-tab="outputs">Output Profiles</button>
+        <button class="modal-tab" data-tab="amps">User AMPs (1–10)</button>
         <button class="modal-tab" data-tab="irs">User IR Slots (1–10)</button>
       </div>
 
@@ -360,6 +361,18 @@
             <input id="new-out-notes" type="text" placeholder="Output notes for AI (optional)" />
             <button type="submit" class="btn btn-sm btn-primary">Add Output</button>
           </form>
+        </div>
+
+        <div id="tab-amps" class="tab-panel">
+          <div class="ir-modal-head">
+            <p class="modal-hint">
+              Custom 3rd-party / GE Labs AMP models loaded on your GE200 (slots <strong>AMP-1</strong> through <strong>AMP-10</strong>, IDs <strong>56–65</strong>). Names auto-sync over USB HID (`0xE3`); add prototype/gain notes so Antigravity AI can pick them accurately.
+            </p>
+            <button id="btn-sync-hw-amps" class="btn btn-sm btn-secondary hidden" title="Populate empty slots from User AMP names read over USB HID">
+              Read AMP Names from GE200 USB
+            </button>
+          </div>
+          <div id="user-amps-grid" class="user-irs-grid"></div>
         </div>
 
         <div id="tab-irs" class="tab-panel">

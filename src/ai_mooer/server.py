@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .catalog import export_catalog_dict, search_catalog
 from .device_adapter import FileDeviceAdapter, UsbHidDeviceAdapter
 from .mo_codec import MoFormatError, encode_mo, format_mooer_filename
-from .models import GuitarProfile, OutputProfile, UserIRSlot
+from .models import GuitarProfile, OutputProfile, UserAmpSlot, UserIRSlot
 from .storage import LibraryStore
 
 log = logging.getLogger("ai_mooer.server")
@@ -131,6 +131,16 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
             debounce_tasks["slot_follow"] = asyncio.create_task(_apply_slot_follow())
             # Also broadcast lightweight status immediately so the HW badge updates without delay
             await _broadcast_state(evt_name, {"slot": evt_data.get("slot"), "name": evt_data.get("name", "")})
+            return
+
+        if evt_name == "hw_ir_names":
+            updated_slots = store.sync_hw_user_names("ir", evt_data.get("ir_names") or [])
+            await _broadcast_state("hw_ir_names", {"updated_slots": updated_slots})
+            return
+
+        if evt_name == "hw_user_amp_names":
+            updated_slots = store.sync_hw_user_names("amp", evt_data.get("user_amp_names") or [])
+            await _broadcast_state("hw_user_amp_names", {"updated_slots": updated_slots})
             return
 
         # Strip large raw preset payload from generic WS metadata
@@ -386,23 +396,18 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         """Populate empty User IR slots 1..10 with actual IR names read from GE200 hardware."""
         if not usb_adapter.is_connected:
             raise HTTPException(status_code=400, detail="GE200 USB is not connected")
-        updated_slots: list[int] = []
-        for item in usb_adapter.hw_ir_names:
-            slot = int(item["slot"])
-            hw_name = item.get("name", "").strip()
-            if hw_name:
-                existing = store.user_irs.get(slot)
-                if not existing or not existing.name.strip():
-                    store.update_user_ir(
-                        UserIRSlot(
-                            slot=slot,
-                            name=hw_name,
-                            description="Auto-read from Mooer GE200 USB HID",
-                        )
-                    )
-                    updated_slots.append(slot)
+        updated_slots = store.sync_hw_user_names("ir", usb_adapter.hw_ir_names)
         await _broadcast_state("usb_ir_names_synced", {"updated_slots": updated_slots})
         return {"hw_ir_names": usb_adapter.hw_ir_names, "updated_slots": updated_slots}
+
+    @app.post("/api/usb/sync-amp-names")
+    async def api_usb_sync_amp_names() -> dict[str, Any]:
+        """Populate empty User AMP slots 1..10 with actual AMP names read from GE200 hardware (`0xE3`)."""
+        if not usb_adapter.is_connected:
+            raise HTTPException(status_code=400, detail="GE200 USB is not connected")
+        updated_slots = store.sync_hw_user_names("amp", usb_adapter.hw_user_amp_names)
+        await _broadcast_state("usb_amp_names_synced", {"updated_slots": updated_slots})
+        return {"hw_user_amp_names": usb_adapter.hw_user_amp_names, "updated_slots": updated_slots}
 
     # ------------------------------------------------------------------
     # Presets
@@ -622,6 +627,21 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         )
         saved = store.update_user_ir(ir)
         await _broadcast_state("user_ir_updated", {"slot": slot})
+        return saved.model_dump()
+
+    @app.put("/api/user-amps/{slot}")
+    async def api_update_user_amp(slot: int, body: dict[str, Any]) -> dict[str, Any]:
+        if not 1 <= slot <= 10:
+            raise HTTPException(status_code=400, detail="User AMP slot must be 1..10")
+        amp = UserAmpSlot(
+            slot=slot,
+            name=body.get("name", ""),
+            prototype=body.get("prototype", ""),
+            gain_style=body.get("gain_style", ""),
+            description=body.get("description", ""),
+        )
+        saved = store.update_user_amp(amp)
+        await _broadcast_state("user_amp_updated", {"slot": slot})
         return saved.model_dump()
 
     @app.patch("/api/settings")

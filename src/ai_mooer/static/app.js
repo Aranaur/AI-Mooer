@@ -8,6 +8,7 @@ const state = {
   guitarProfiles: [],
   outputProfiles: [],
   userIRs: [],
+  userAmps: [],
   settings: {},
   history: { undo: 0, redo: 0 },
   ab: { A: false, B: false },
@@ -70,6 +71,10 @@ function getUserIR(slot) {
   return state.userIRs.find((u) => u.slot === slot) || { slot, name: "", speaker: "", mic: "", description: "" };
 }
 
+function getUserAmp(slot) {
+  return state.userAmps.find((u) => u.slot === slot) || { slot, name: "", prototype: "", gain_style: "", description: "" };
+}
+
 function pulseHwBadge() {
   const badge = document.getElementById("usb-live-badge");
   if (!badge) return;
@@ -88,6 +93,7 @@ function applyServerState(payload) {
   state.guitarProfiles = payload.guitar_profiles || [];
   state.outputProfiles = payload.output_profiles || [];
   state.userIRs = payload.user_irs || [];
+  state.userAmps = payload.user_amps || [];
   state.settings = payload.settings || {};
   state.history = payload.history || { undo: 0, redo: 0 };
   state.ab = payload.ab || { A: false, B: false };
@@ -222,6 +228,7 @@ function renderTopbar() {
   const usbText = document.getElementById("usb-btn-text");
   const usbBar = document.getElementById("usb-live-bar");
   const syncIrBtn = document.getElementById("btn-sync-hw-irs");
+  const syncAmpBtn = document.getElementById("btn-sync-hw-amps");
   const fwBadge = document.getElementById("fw-badge");
   if (fwBadge && state.usb?.firmware) {
     fwBadge.textContent = `GE200 ${state.usb.firmware}`;
@@ -272,30 +279,35 @@ function renderTopbar() {
       }
     }
     syncIrBtn?.classList.remove("hidden");
+    syncAmpBtn?.classList.remove("hidden");
   } else if (state.usb?.needs_replug) {
     usbBtn.className = "status-pill status-usb-btn usb-replug";
     usbText.textContent = "Reboot GE200 Power (Auto-Reconnects)";
     usbBtn.title = state.usb.last_error || "GE200 HID endpoint froze during system sleep. Power-cycle GE200 (9V) — Studio reconnects automatically once it boots.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
+    syncAmpBtn?.classList.add("hidden");
   } else if (state.usb?.reconnecting) {
     usbBtn.className = "status-pill status-usb-btn usb-detected";
     usbText.textContent = "Reconnecting USB… (Cancel)";
     usbBtn.title = state.usb.last_error || "Waiting for GE200 after system wake or cable replug. Click to cancel.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
+    syncAmpBtn?.classList.add("hidden");
   } else if (state.usb?.detected_devices?.length > 0) {
     usbBtn.className = "status-pill status-usb-btn usb-detected";
     usbText.textContent = "GE200 Ready • Connect USB";
     usbBtn.title = state.device?.note || "GE200 detected! Quit Mooer Studio and click to connect live.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
+    syncAmpBtn?.classList.add("hidden");
   } else {
     usbBtn.className = "status-pill status-usb-btn";
     usbText.textContent = "Connect USB (.mo Bridge)";
     usbBtn.title = state.device?.note || "Connect Mooer GE200 via USB or use .mo export.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
+    syncAmpBtn?.classList.add("hidden");
   }
 }
 
@@ -362,13 +374,17 @@ function renderSidebar() {
     const isLiveMirror = p.id === "hw-live-mirror";
     const card = document.createElement("div");
     card.className = `preset-card ${p.id === state.activePresetId ? "active" : ""} ${isLiveMirror ? "preset-card-live" : ""} ${state.selectMode && isChecked ? "bulk-selected" : ""}`;
-    const ampM = getModelDef("amp", p.data.blocks.amp?.model);
-    const cabM = getModelDef("cab", p.data.blocks.cab?.model);
+    const ampModelId = p.data.blocks.amp?.model;
+    const cabModelId = p.data.blocks.cab?.model;
+    const ampM = getModelDef("amp", ampModelId);
+    const cabM = getModelDef("cab", cabModelId);
+    const userAmpName = ampModelId >= 56 ? getUserAmp(ampModelId - 55).name : "";
+    const userIrName = cabModelId >= 27 ? getUserIR(cabModelId - 26).name : "";
     const metaLine = isLiveMirror
       ? "GE200 Live Mirror • Click Pull to save"
       : [p.artist, p.song].filter(Boolean).join(" — ") || p.song_set || "Custom Patch";
-    const ampText = p.data.blocks.amp?.enabled ? ampM?.code || "AMP" : "AMP OFF";
-    const cabText = p.data.blocks.cab?.enabled ? cabM?.code || "CAB" : "CAB OFF";
+    const ampText = p.data.blocks.amp?.enabled ? userAmpName || ampM?.code || "AMP" : "AMP OFF";
+    const cabText = p.data.blocks.cab?.enabled ? userIrName || cabM?.code || "CAB" : "CAB OFF";
 
     card.innerHTML = `
       <div class="preset-card-top">
@@ -447,7 +463,13 @@ function renderSignalChain() {
     let protoLabel = model ? model.prototype : "";
     let codeLabel = model ? model.code : `#${blk.model}`;
 
-    if (key === "cab" && blk.model >= 27) {
+    if (key === "amp" && blk.model >= 56) {
+      const ua = getUserAmp(blk.model - 55);
+      if (ua.name) {
+        codeLabel = ua.name;
+        protoLabel = ua.prototype || `User AMP Slot ${ua.slot}`;
+      }
+    } else if (key === "cab" && blk.model >= 27) {
       const ir = getUserIR(blk.model - 26);
       if (ir.name) {
         protoLabel = ir.name;
@@ -551,12 +573,15 @@ function renderBlockEditor() {
     patchActivePreset({ data: { blocks: { [key]: { enabled: blk.enabled } } } }, true);
   };
 
-  // Dual-named model selector: GE200 Code — Real Prototype (or User IR Name)
+  // Dual-named model selector: GE200 Code — Real Prototype (or User AMP / User IR Name)
   const sel = document.getElementById("editor-model-select");
   sel.innerHTML = models
     .map((m) => {
       let proto = m.prototype;
-      if (key === "cab" && m.id >= 27) {
+      if (key === "amp" && m.id >= 56) {
+        const ua = getUserAmp(m.id - 55);
+        if (ua.name) proto = ua.prototype ? `User AMP: ${ua.name} (${ua.prototype})` : `User AMP: ${ua.name}`;
+      } else if (key === "cab" && m.id >= 27) {
         const ir = getUserIR(m.id - 26);
         if (ir.name) proto = `User IR: ${ir.name}`;
       }
@@ -573,7 +598,13 @@ function renderBlockEditor() {
   // Prototype & character bar
   let protoText = model?.prototype || "";
   let charText = model?.character || "";
-  if (key === "cab" && blk.model >= 27) {
+  if (key === "amp" && blk.model >= 56) {
+    const ua = getUserAmp(blk.model - 55);
+    if (ua.name) {
+      protoText = ua.prototype ? `${ua.name} (${ua.prototype})` : `${ua.name} (User AMP Slot ${ua.slot})`;
+      charText = ua.description || (ua.gain_style ? `Style: ${ua.gain_style}` : "Loaded on Mooer GE200 User AMP slot.");
+    }
+  } else if (key === "cab" && blk.model >= 27) {
     const ir = getUserIR(blk.model - 26);
     if (ir.name) {
       protoText = `${ir.name} (${ir.speaker || "Custom IR"})`;
@@ -629,13 +660,22 @@ function renderBlockEditor() {
   const controls = document.getElementById("editor-controls");
   controls.innerHTML = "";
 
-  if (key === "cab" && blk.model >= 27) {
+  if (key === "amp" && blk.model >= 56) {
+    const ua = getUserAmp(blk.model - 55);
+    const banner = document.createElement("div");
+    banner.className = "user-ir-banner user-amp-banner";
+    banner.innerHTML = `
+      <h4>User AMP Slot ${ua.slot} (#${blk.model}): ${escapeHtml(ua.name || "Unregistered Slot")}</h4>
+      <p>${escapeHtml(ua.description || "Open 'Rig, AMPs & IRs' to add prototype/gain notes so Antigravity AI can use this custom amp model.")}</p>
+    `;
+    controls.appendChild(banner);
+  } else if (key === "cab" && blk.model >= 27) {
     const ir = getUserIR(blk.model - 26);
     const banner = document.createElement("div");
     banner.className = "user-ir-banner";
     banner.innerHTML = `
       <h4>User IR Slot ${ir.slot}: ${escapeHtml(ir.name || "Unregistered Slot")}</h4>
-      <p>${escapeHtml(ir.description || "Click 'Rig & User IRs' in the top bar to register this IR's cabinet/speaker/mic details so AI can choose it accurately.")}</p>
+      <p>${escapeHtml(ir.description || "Click 'Rig, AMPs & IRs' in the top bar to register this IR's cabinet/speaker/mic details so AI can choose it accurately.")}</p>
     `;
     controls.appendChild(banner);
   }
@@ -1079,6 +1119,38 @@ function renderRigModal() {
     };
   });
 
+  const ampGrid = document.getElementById("user-amps-grid");
+  if (ampGrid) {
+    ampGrid.innerHTML = state.userAmps
+      .map(
+        (ua) => `
+      <div class="ir-row" data-slot="${ua.slot}">
+        <span class="ir-slot-tag amp-slot-tag">AMP-${ua.slot}</span>
+        <input class="amp-name" type="text" placeholder="GE200 Name (e.g. CALI DUAL 1)" value="${escapeHtml(ua.name)}" />
+        <input class="amp-proto" type="text" placeholder="Real Amp Prototype" value="${escapeHtml(ua.prototype)}" />
+        <input class="amp-gain" type="text" placeholder="Clean / Crunch / High-Gain" value="${escapeHtml(ua.gain_style)}" />
+        <input class="amp-desc" type="text" placeholder="Character / notes for AI" value="${escapeHtml(ua.description)}" />
+        <button class="btn btn-xs btn-primary amp-save">Save</button>
+      </div>`
+      )
+      .join("");
+    ampGrid.querySelectorAll(".ir-row").forEach((row) => {
+      row.querySelector(".amp-save").onclick = async () => {
+        const slot = Number(row.dataset.slot);
+        await api(`/api/user-amps/${slot}`, {
+          method: "PUT",
+          body: {
+            name: row.querySelector(".amp-name").value.trim(),
+            prototype: row.querySelector(".amp-proto").value.trim(),
+            gain_style: row.querySelector(".amp-gain").value.trim(),
+            description: row.querySelector(".amp-desc").value.trim(),
+          },
+        });
+        toast(`Saved User AMP-${slot} (#${55 + slot})`);
+      };
+    });
+  }
+
   const irGrid = document.getElementById("user-irs-grid");
   irGrid.innerHTML = state.userIRs
     .map(
@@ -1249,6 +1321,16 @@ function wireEvents() {
       toast(`Synced ${res.updated_slots.length} User IR slot(s) from GE200`);
     } catch (e) {
       toast(`IR sync failed: ${e.message}`);
+    }
+  };
+
+  document.getElementById("btn-sync-hw-amps").onclick = async () => {
+    try {
+      const res = await api("/api/usb/sync-amp-names", { method: "POST" });
+      renderRigModal();
+      toast(`Synced ${res.updated_slots.length} User AMP slot(s) from GE200`);
+    } catch (e) {
+      toast(`AMP sync failed: ${e.message}`);
     }
   };
 

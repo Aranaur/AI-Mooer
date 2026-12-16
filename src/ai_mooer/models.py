@@ -95,6 +95,14 @@ class UserIRSlot(BaseModel):
     description: str = ""
 
 
+class UserAmpSlot(BaseModel):
+    slot: int = Field(..., ge=1, le=10)
+    name: str = ""
+    prototype: str = ""
+    gain_style: str = ""
+    description: str = ""
+
+
 class AppSettings(BaseModel):
     active_guitar_profile_id: str = "gtr-humbucker"
     active_output_profile_id: str = "out-headphones"

@@ -1181,6 +1181,15 @@ input:focus, select:focus, textarea:focus {
   color: var(--text-1);
 }
 
+.user-amp-banner {
+  background: rgba(249, 115, 22, 0.11);
+  border-color: rgba(249, 115, 22, 0.38);
+}
+
+.user-amp-banner h4 {
+  color: #fed7aa;
+}
+
 /* Bottom Grid */
 .bottom-grid {
   display: grid;
@@ -1521,6 +1530,10 @@ input:focus, select:focus, textarea:focus {
   font-family: var(--font-mono);
   font-weight: 700;
   color: #c084fc;
+}
+
+.amp-slot-tag {
+  color: #fb923c;
 }
 
 /* Toast */

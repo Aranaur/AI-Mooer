@@ -18,7 +18,7 @@ def test_api_lifecycle_and_mo_export(tmp_path: Path):
     # Catalog check
     cat = client.get("/api/catalog").json()
     assert cat["firmware"] == "V2.0.3"
-    assert len(cat["models"]["amp"]) == 55
+    assert len(cat["models"]["amp"]) == 65  # 55 stock + 10 User AMPs
     assert len(cat["models"]["cab"]) == 36  # 26 stock + 10 User IRs
     assert len(cat["models"]["ds"]) == 20
 
@@ -61,15 +61,24 @@ def test_api_lifecycle_and_mo_export(tmp_path: Path):
     recalled = client.post(f"/api/presets/{preset_id}/ab/A/recall").json()
     assert recalled["data"]["preset_vol"] == 77
 
-    # User IR slot registration
+    # User IR & User AMP slot registration
     ir_res = client.put(
         "/api/user-irs/1",
         json={"name": "OwnHammer 412 V30", "speaker": "Celestion V30", "mic": "SM57+R121", "description": "Tight modern metal"},
     )
     assert ir_res.status_code == 200
+    amp_res = client.put(
+        "/api/user-amps/1",
+        json={"name": "CALI DUAL 1", "prototype": "Mesa Dual Rectifier Ch3", "gain_style": "High-Gain", "description": "Modern metal rhythm"},
+    )
+    assert amp_res.status_code == 200
     rig_ctx = client.get("/api/rig-context").json()
     assert len(rig_ctx["populated_user_irs"]) == 1
     assert rig_ctx["populated_user_irs"][0]["name"] == "OwnHammer 412 V30"
+    assert rig_ctx["populated_user_irs"][0]["model_id"] == 27
+    assert len(rig_ctx["populated_user_amps"]) == 1
+    assert rig_ctx["populated_user_amps"][0]["name"] == "CALI DUAL 1"
+    assert rig_ctx["populated_user_amps"][0]["model_id"] == 56
 
     # Binary .mo download verification
     dl = client.get(f"/api/presets/{preset_id}/export.mo")
