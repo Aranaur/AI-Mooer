@@ -20,6 +20,15 @@ const state = {
   selectedIds: new Set(),
   dragSourceKey: null,
   tapTimestamps: [],
+  hwBank: {
+    slots: [],
+    syncedCount: 0,
+    usedCount: 0,
+    emptyCount: 0,
+    query: "",
+    filter: "all",
+    selectedSlots: new Set(),
+  },
 };
 
 let ws = null;
@@ -125,6 +134,16 @@ function applyServerState(payload) {
     toast(payload.meta.reconnecting ? `USB interrupted — waiting to reconnect…` : `GE200 USB disconnected: ${payload.meta.error}`);
   }
   renderAll();
+  const bankModal = document.getElementById("bank-modal");
+  if (
+    bankModal &&
+    !bankModal.classList.contains("hidden") &&
+    ["hw_presets_synced", "hw_presets_progress", "hw_slot_changed", "hw_slot_followed", "usb_bank_imported", "usb_saved_to_hardware", "usb_slot_selected"].includes(
+      payload.reason
+    )
+  ) {
+    loadHwBank();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +263,10 @@ function renderTopbar() {
     const liveBadge = document.getElementById("usb-live-badge");
     const cachedCount = state.usb.hw_cached_count || 0;
     const syncNote = cachedCount > 0 && cachedCount < 200 ? ` (${cachedCount}/200)` : "";
+    const bankBtn = document.getElementById("btn-hw-bank-modal");
+    if (bankBtn) {
+      bankBtn.textContent = cachedCount > 0 ? `GE200 Memory (${cachedCount})` : "GE200 Memory";
+    }
     if (state.usb.hw_active_slot) {
       const hwName = state.usb.hw_active_name ? `: ${state.usb.hw_active_name}` : "";
       liveBadge.innerHTML = `<span class="dot"></span> GE200 P${String(state.usb.hw_active_slot).padStart(3, "0")}${escapeHtml(hwName)}${syncNote}`;
@@ -1183,6 +1206,169 @@ function renderRigModal() {
 }
 
 // ---------------------------------------------------------------------------
+// GE200 Hardware Bank Browser (P001..P200) & ZIP Backup
+// ---------------------------------------------------------------------------
+async function loadHwBank() {
+  try {
+    const data = await api("/api/usb/bank");
+    state.hwBank.slots = data.slots || [];
+    state.hwBank.syncedCount = data.synced_count || 0;
+    state.hwBank.usedCount = data.used_count || 0;
+    state.hwBank.emptyCount = data.empty_count || 0;
+    renderBankModal();
+  } catch (e) {
+    toast(`Failed to load GE200 memory: ${e.message}`);
+  }
+}
+
+const BLOCK_SHORT_LABELS = {
+  fx: "FX",
+  ds: "DS",
+  amp: "AMP",
+  cab: "CAB",
+  ns: "NS",
+  eq: "EQ",
+  mod: "MOD",
+  delay: "DLY",
+  reverb: "REV",
+};
+
+function renderBankModal() {
+  const { slots, syncedCount, usedCount, emptyCount, query, filter, selectedSlots } = state.hwBank;
+  const statsEl = document.getElementById("bank-stats-pill");
+  if (statsEl) {
+    statsEl.textContent =
+      syncedCount < 200
+        ? `Syncing ${syncedCount}/200 • ${usedCount} Used • ${emptyCount} Empty`
+        : `${usedCount} Used • ${emptyCount} Empty (200/200 Synced)`;
+  }
+
+  const filterBtns = document.querySelectorAll("#bank-filter-group .seg-btn");
+  filterBtns.forEach((btn) => {
+    const f = btn.dataset.filter;
+    btn.classList.toggle("active", f === filter);
+    if (f === "all") btn.textContent = `All (${syncedCount})`;
+    else if (f === "used") btn.textContent = `Used (${usedCount})`;
+    else if (f === "empty") btn.textContent = `Empty (${emptyCount})`;
+  });
+
+  const impBtn = document.getElementById("btn-bank-import-selected");
+  if (impBtn) {
+    impBtn.textContent = `Import Selected (${selectedSlots.size})`;
+    impBtn.disabled = selectedSlots.size === 0;
+  }
+
+  const backupAllBtn = document.getElementById("btn-bank-backup-all");
+  const backupUsedBtn = document.getElementById("btn-bank-backup-used");
+  if (backupAllBtn) backupAllBtn.disabled = syncedCount === 0;
+  if (backupUsedBtn) backupUsedBtn.disabled = usedCount === 0;
+
+  const q = query.trim().toLowerCase();
+  const filtered = slots.filter((item) => {
+    if (filter === "used" && item.is_empty) return false;
+    if (filter === "empty" && !item.is_empty) return false;
+    if (!q) return true;
+    const hay = [
+      `p${String(item.slot).padStart(3, "0")}`,
+      String(item.slot),
+      item.name,
+      item.amp_code,
+      item.amp_prototype,
+      item.cab_code,
+      item.cab_prototype,
+      ...(item.enabled_blocks || []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return q.split(/\s+/).every((tok) => hay.includes(tok));
+  });
+
+  const list = document.getElementById("bank-slots-list");
+  if (!list) return;
+  if (syncedCount === 0) {
+    list.innerHTML = `<div class="bank-empty-state">Waiting for GE200 preset table sync (0xA5)… Connect USB and wait a few seconds.</div>`;
+    return;
+  }
+  if (filtered.length === 0) {
+    list.innerHTML = `<div class="bank-empty-state">No hardware slots match "${escapeHtml(query)}".</div>`;
+    return;
+  }
+
+  const activeHwSlot = state.usb?.hw_active_slot;
+  list.innerHTML = "";
+  for (const item of filtered) {
+    const isActive = item.slot === activeHwSlot;
+    const isChecked = selectedSlots.has(item.slot);
+    const row = document.createElement("div");
+    row.className = `bank-row ${isActive ? "is-active" : ""} ${item.is_empty ? "is-empty" : ""}`;
+
+    const ampLabel = item.amp_enabled ? item.amp_code : "AMP OFF";
+    const cabLabel = item.cab_enabled ? item.cab_code : "CAB OFF";
+    const chipsHtml = (item.enabled_blocks || [])
+      .map((bk) => {
+        const bdef = getBlockDef(bk);
+        const col = bdef?.color || "#64748b";
+        return `<span class="bank-mini-chip" style="border-color:${col}66;color:${col}">${BLOCK_SHORT_LABELS[bk] || bk.toUpperCase()}</span>`;
+      })
+      .join("");
+
+    row.innerHTML = `
+      <input type="checkbox" class="preset-select-cb bank-cb" ${isChecked ? "checked" : ""} />
+      <span class="preset-slot-badge bank-slot-num">P${String(item.slot).padStart(3, "0")}</span>
+      <div class="bank-name-col">
+        <div class="bank-name-line">
+          <span class="bank-preset-name">${escapeHtml(item.name)}</span>
+          ${isActive ? `<span class="section-badge badge-live">ON PEDAL</span>` : ""}
+          ${item.in_library ? `<span class="section-badge badge-inlib">IN LIB</span>` : ""}
+        </div>
+        <div class="bank-gear-line">${escapeHtml(ampLabel)} → ${escapeHtml(cabLabel)}</div>
+      </div>
+      <div class="bank-block-chips">${chipsHtml || `<span class="bank-muted">Bypassed</span>`}</div>
+      <div class="bank-row-actions">
+        <button class="btn btn-xs btn-ghost bank-btn-switch" title="Switch physical GE200 to P${String(item.slot).padStart(3, "0")}">Switch</button>
+        <button class="btn btn-xs btn-secondary bank-btn-import" title="Import into Studio Library">Import</button>
+        <button class="btn btn-xs btn-ghost bank-btn-mo" title="Download P${String(item.slot).padStart(3, "0")}-${escapeHtml(item.name)}.mo">.mo</button>
+      </div>
+    `;
+
+    row.querySelector(".bank-cb").onchange = (e) => {
+      if (e.target.checked) selectedSlots.add(item.slot);
+      else selectedSlots.delete(item.slot);
+      if (impBtn) {
+        impBtn.textContent = `Import Selected (${selectedSlots.size})`;
+        impBtn.disabled = selectedSlots.size === 0;
+      }
+    };
+
+    row.querySelector(".bank-btn-switch").onclick = async () => {
+      try {
+        await api("/api/usb/select-slot", { method: "POST", body: { slot: item.slot, pull: false } });
+        toast(`Switched GE200 to P${String(item.slot).padStart(3, "0")}: ${item.name}`);
+        await loadHwBank();
+      } catch (e) {
+        toast(`Switch failed: ${e.message}`);
+      }
+    };
+
+    row.querySelector(".bank-btn-import").onclick = async () => {
+      try {
+        await api("/api/usb/bank/import", { method: "POST", body: { slots: [item.slot] } });
+        toast(`Imported P${String(item.slot).padStart(3, "0")} "${item.name}" to Library`);
+        await loadHwBank();
+      } catch (e) {
+        toast(`Import failed: ${e.message}`);
+      }
+    };
+
+    row.querySelector(".bank-btn-mo").onclick = () => {
+      window.location.href = `/api/usb/bank/${item.slot}/export.mo`;
+    };
+
+    list.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // File Import / Export & Event Wiring
 // ---------------------------------------------------------------------------
 async function importMoFiles(fileList) {
@@ -1354,8 +1540,13 @@ function wireEvents() {
     if (p) await api(`/api/presets/${p.id}/redo`, { method: "POST" });
   };
 
-  // Keyboard Undo/Redo
+  // Keyboard Undo/Redo & Escape to close modals
   window.addEventListener("keydown", async (e) => {
+    if (e.key === "Escape") {
+      document.getElementById("rig-modal")?.classList.add("hidden");
+      document.getElementById("bank-modal")?.classList.add("hidden");
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
       if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
       e.preventDefault();
@@ -1500,6 +1691,48 @@ function wireEvents() {
   bindMeta("meta-song-set", "song_set", (v) => v.trim());
   bindMeta("meta-tags", "tags", (v) => v.split(",").map((t) => t.trim()).filter(Boolean));
   bindMeta("meta-ai-notes", "ai_notes");
+
+  // GE200 Bank Browser Modal
+  const bankModal = document.getElementById("bank-modal");
+  document.getElementById("btn-hw-bank-modal").onclick = async () => {
+    bankModal.classList.remove("hidden");
+    await loadHwBank();
+    document.getElementById("bank-search")?.focus();
+  };
+  document.getElementById("btn-close-bank-modal").onclick = () => bankModal.classList.add("hidden");
+  bankModal.onclick = (e) => {
+    if (e.target === bankModal) bankModal.classList.add("hidden");
+  };
+  document.getElementById("bank-search").oninput = (e) => {
+    state.hwBank.query = e.target.value;
+    renderBankModal();
+  };
+  document.querySelectorAll("#bank-filter-group .seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      state.hwBank.filter = btn.dataset.filter || "all";
+      renderBankModal();
+    };
+  });
+  document.getElementById("btn-bank-import-selected").onclick = async () => {
+    const slots = Array.from(state.hwBank.selectedSlots).sort((a, b) => a - b);
+    if (!slots.length) return;
+    try {
+      const res = await api("/api/usb/bank/import", { method: "POST", body: { slots } });
+      state.hwBank.selectedSlots.clear();
+      toast(`Imported ${res.count} preset(s) from GE200 memory`);
+      await loadHwBank();
+    } catch (e) {
+      toast(`Batch import failed: ${e.message}`);
+    }
+  };
+  document.getElementById("btn-bank-backup-used").onclick = () => {
+    window.location.href = "/api/usb/bank/backup.zip?only_used=true";
+    toast("Downloading GE200 Used Presets Backup (.zip)…");
+  };
+  document.getElementById("btn-bank-backup-all").onclick = () => {
+    window.location.href = "/api/usb/bank/backup.zip?only_used=false";
+    toast("Downloading Full GE200 200-Slot Backup (.zip)…");
+  };
 
   // Rig Modal
   const modal = document.getElementById("rig-modal");

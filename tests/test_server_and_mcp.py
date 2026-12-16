@@ -133,3 +133,59 @@ def test_mcp_studio_client_bypasses_proxy_for_loopback(monkeypatch):
     monkeypatch.setattr(mcp_server, "STUDIO_URL", "https://studio.example.com")
     with mcp_server._studio_client() as client:
         assert client._trust_env is True
+
+
+def test_mcp_list_hw_presets(monkeypatch):
+    def fake_request(_method: str, path: str, _json_body=None):
+        if "filter=empty" in path:
+            return {
+                "connected": True,
+                "synced_count": 200,
+                "used_count": 150,
+                "empty_count": 50,
+                "hw_active_slot": 154,
+                "slots": [
+                    {
+                        "slot": 151,
+                        "name": "EMPTY",
+                        "is_empty": True,
+                        "is_active": False,
+                        "in_library": False,
+                        "amp_code": "65 US DX",
+                        "amp_enabled": False,
+                        "cab_code": "US DLX 112",
+                        "cab_enabled": False,
+                        "enabled_blocks": [],
+                    }
+                ],
+            }
+        return {
+            "connected": True,
+            "synced_count": 200,
+            "used_count": 150,
+            "empty_count": 50,
+            "hw_active_slot": 154,
+            "slots": [
+                {
+                    "slot": 154,
+                    "name": "FLOODS OUTRO",
+                    "is_empty": False,
+                    "is_active": True,
+                    "in_library": True,
+                    "amp_code": "JAZZ 120",
+                    "amp_enabled": True,
+                    "cab_code": "JAZZ 212",
+                    "cab_enabled": True,
+                    "enabled_blocks": ["amp", "cab", "delay"],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(mcp_server, "_studio_request", fake_request)
+    out = json.loads(mcp_server.list_hw_presets(query="FLOODS", only_used=True))
+    assert out["connected"] is True
+    assert out["used_count"] == 150
+    assert out["empty_count"] == 50
+    assert out["first_empty_slots"] == [151]
+    assert out["slots"][0]["slot"] == 154
+    assert out["slots"][0]["amp"] == "JAZZ 120"

@@ -534,4 +534,85 @@ def test_decode_rx_0xE3_user_amp_names_and_auto_sync(tmp_path: Path):
         ]
 
 
+def test_hw_bank_api_import_export_and_zip_backup(tmp_path: Path):
+    import io
+    import json
+    import zipfile
+    from ai_mooer.mo_codec import MO_FILE_SIZE, decode_mo
+
+    app = create_app(root_dir=tmp_path)
+    adapter = app.state.adapter
+
+    with TestClient(app) as client:
+        # Register User AMP slot 1 (#56) so bank summary resolves custom AMP name
+        client.put("/api/user-amps/1", json={"name": "CALI DUAL 1", "prototype": "Mesa Dual Rec"})
+
+        p032 = default_preset_dict("JCM808 RYHTHM")
+        p032["blocks"]["amp"] = {"model": 7, "enabled": True, "params": [70, 50, 60, 65, 55, 75]}
+        p151 = default_preset_dict("EMPTY")
+        p154 = default_preset_dict("FLOODS OUTRO")
+        p154["blocks"]["amp"] = {"model": 56, "enabled": True, "params": [50, 55, 48, 65, 60, 80]}
+
+        adapter._connected = True
+        adapter._dev = object()
+        adapter.hw_active_slot = 154
+        adapter.hw_presets_cache = {32: p032, 151: p151, 154: p154}
+        adapter.hw_preset_names = {32: "JCM808 RYHTHM", 151: "EMPTY", 154: "FLOODS OUTRO"}
+
+        # Full bank listing + counts + User AMP resolution
+        bank = client.get("/api/usb/bank").json()
+        assert bank["synced_count"] == 3
+        assert bank["used_count"] == 2
+        assert bank["empty_count"] == 1
+        by_slot = {s["slot"]: s for s in bank["slots"]}
+        assert by_slot[151]["is_empty"] is True
+        assert by_slot[154]["is_active"] is True
+        assert by_slot[154]["amp_code"] == "CALI DUAL 1"
+
+        # Filter & search checks
+        assert [s["slot"] for s in client.get("/api/usb/bank?filter=empty").json()["slots"]] == [151]
+        assert [s["slot"] for s in client.get("/api/usb/bank?filter=used").json()["slots"]] == [32, 154]
+        assert [s["slot"] for s in client.get("/api/usb/bank?q=cali").json()["slots"]] == [154]
+
+        # Batch import slots 32 & 154 into library
+        imp = client.post("/api/usb/bank/import", json={"slots": [32, 154]})
+        assert imp.status_code == 200
+        assert imp.json()["count"] == 2
+        bank_after = {s["slot"]: s for s in client.get("/api/usb/bank").json()["slots"]}
+        assert bank_after[32]["in_library"] is True
+        assert bank_after[154]["in_library"] is True
+
+        # Single-slot direct .mo export from hardware cache
+        mo_resp = client.get("/api/usb/bank/154/export.mo")
+        assert mo_resp.status_code == 200
+        assert len(mo_resp.content) == MO_FILE_SIZE
+        dec = decode_mo(mo_resp.content)
+        assert dec["checksum_ok"] is True
+        assert dec["name"] == "FLOODS OUTRO"
+        assert dec["blocks"]["amp"]["model"] == 56
+
+        # Full ZIP backup (all 3 slots + manifest.json)
+        z_all = client.get("/api/usb/bank/backup.zip?only_used=false")
+        assert z_all.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(z_all.content)) as zf:
+            names = set(zf.namelist())
+            assert "manifest.json" in names
+            assert "presets/P032-JCM808 RYHTHM.mo" in names
+            assert "presets/P151-EMPTY.mo" in names
+            assert "presets/P154-FLOODS OUTRO.mo" in names
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            assert manifest["preset_count"] == 3
+            assert len(zf.read("presets/P154-FLOODS OUTRO.mo")) == MO_FILE_SIZE
+
+        # Used-only ZIP backup (skips P151 EMPTY)
+        z_used = client.get("/api/usb/bank/backup.zip?only_used=true")
+        assert z_used.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(z_used.content)) as zf:
+            names = set(zf.namelist())
+            assert "presets/P151-EMPTY.mo" not in names
+            assert "presets/P032-JCM808 RYHTHM.mo" in names
+            assert "presets/P154-FLOODS OUTRO.mo" in names
+
+
+
 

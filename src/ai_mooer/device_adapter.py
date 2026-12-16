@@ -742,6 +742,20 @@ class UsbHidDeviceAdapter(DeviceAdapter):
     # ------------------------------------------------------------------
     # Live Hardware Control Methods
     # ------------------------------------------------------------------
+    def get_hw_bank_snapshot(self) -> list[tuple[int, dict[str, Any]]]:
+        """Return a thread-safe sorted snapshot of all cached hardware slots `[(slot, preset_data), ...]`."""
+        with self._lock:
+            return [
+                (slot, copy.deepcopy(self.hw_presets_cache[slot]))
+                for slot in sorted(self.hw_presets_cache.keys())
+            ]
+
+    def get_hw_cached_preset(self, slot: int) -> dict[str, Any] | None:
+        """Return a deep copy of a single cached hardware slot 1..200, or None if not synced."""
+        with self._lock:
+            data = self.hw_presets_cache.get(int(slot))
+            return copy.deepcopy(data) if data is not None else None
+
     def pull_active_preset(self, timeout: float = 2.0) -> tuple[int, dict[str, Any]]:
         """Return the real active (slot, preset_data) currently loaded on the physical GE200."""
         if not self.is_connected:

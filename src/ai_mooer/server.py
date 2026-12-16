@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import logging
 import os
+import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +18,12 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, 
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .catalog import export_catalog_dict, search_catalog
+from .catalog import BLOCK_DEFS, export_catalog_dict, get_model, search_catalog
 from .device_adapter import FileDeviceAdapter, UsbHidDeviceAdapter
 from .mo_codec import MoFormatError, encode_mo, format_mooer_filename
 from .models import GuitarProfile, OutputProfile, UserAmpSlot, UserIRSlot
-from .storage import LibraryStore
+from .storage import LIVE_MIRROR_ID, LibraryStore
+from .usb_protocol import is_empty_hw_slot_name
 
 log = logging.getLogger("ai_mooer.server")
 
@@ -408,6 +413,198 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         updated_slots = store.sync_hw_user_names("amp", usb_adapter.hw_user_amp_names)
         await _broadcast_state("usb_amp_names_synced", {"updated_slots": updated_slots})
         return {"hw_user_amp_names": usb_adapter.hw_user_amp_names, "updated_slots": updated_slots}
+
+    def _summarize_hw_slot(slot: int, hw_data: dict[str, Any], saved_slots: set[int]) -> dict[str, Any]:
+        name = str(hw_data.get("name", "")).strip() or "EMPTY"
+        is_empty = is_empty_hw_slot_name(name)
+        blocks = hw_data.get("blocks") or {}
+        amp_blk = blocks.get("amp") or {}
+        cab_blk = blocks.get("cab") or {}
+        amp_id = int(amp_blk.get("model", 1))
+        cab_id = int(cab_blk.get("model", 1))
+        amp_m = get_model("amp", amp_id)
+        cab_m = get_model("cab", cab_id)
+
+        amp_code = amp_m.code if amp_m else f"AMP #{amp_id}"
+        amp_proto = amp_m.prototype if amp_m else ""
+        if amp_id >= 56:
+            ua = store.user_amps.get(amp_id - 55)
+            if ua and not is_empty_hw_slot_name(ua.name):
+                amp_code = ua.name
+                amp_proto = ua.prototype or f"User AMP Slot {ua.slot}"
+
+        cab_code = cab_m.code if cab_m else f"CAB #{cab_id}"
+        cab_proto = cab_m.prototype if cab_m else ""
+        if cab_id >= 27:
+            ui = store.user_irs.get(cab_id - 26)
+            if ui and not is_empty_hw_slot_name(ui.name):
+                cab_code = ui.name
+                cab_proto = ui.speaker or f"User IR Slot {ui.slot}"
+
+        chain = hw_data.get("chain") or [b.key for b in BLOCK_DEFS]
+        enabled_blocks = [bk for bk in chain if (blocks.get(bk) or {}).get("enabled", False)]
+        return {
+            "slot": slot,
+            "name": name,
+            "is_empty": is_empty,
+            "is_active": usb_adapter.hw_active_slot == slot,
+            "in_library": slot in saved_slots,
+            "amp_id": amp_id,
+            "amp_code": amp_code,
+            "amp_prototype": amp_proto,
+            "amp_enabled": bool(amp_blk.get("enabled", False)),
+            "cab_id": cab_id,
+            "cab_code": cab_code,
+            "cab_prototype": cab_proto,
+            "cab_enabled": bool(cab_blk.get("enabled", False)),
+            "enabled_blocks": enabled_blocks,
+            "bpm": int(hw_data.get("bpm", 120)),
+            "preset_vol": int(hw_data.get("preset_vol", 100)),
+        }
+
+    @app.get("/api/usb/bank")
+    async def api_usb_bank(
+        q: str = Query("", description="Filter by slot number, name, amp, or cab"),
+        filter: str = Query("all", description="all | used | empty"),
+    ) -> dict[str, Any]:
+        """List all cached GE200 hardware presets (P001..P200) with amp/cab summary and empty counts."""
+        snapshot = usb_adapter.get_hw_bank_snapshot()
+        saved_slots = {p.slot for p in store.presets.values() if p.id != LIVE_MIRROR_ID}
+        all_items = [_summarize_hw_slot(slot, data, saved_slots) for slot, data in snapshot]
+        used_count = sum(1 for item in all_items if not item["is_empty"])
+        empty_count = len(all_items) - used_count
+
+        flt = filter.strip().lower()
+        query = q.strip().lower()
+        filtered: list[dict[str, Any]] = []
+        for item in all_items:
+            if flt == "used" and item["is_empty"]:
+                continue
+            if flt == "empty" and not item["is_empty"]:
+                continue
+            if query:
+                slot_label = f"p{item['slot']:03d} {item['slot']}"
+                hay = " ".join(
+                    [
+                        slot_label,
+                        item["name"],
+                        item["amp_code"],
+                        item["amp_prototype"],
+                        item["cab_code"],
+                        item["cab_prototype"],
+                        " ".join(item["enabled_blocks"]),
+                    ]
+                ).lower()
+                if not all(tok in hay for tok in query.split()):
+                    continue
+            filtered.append(item)
+
+        return {
+            "connected": usb_adapter.is_connected,
+            "firmware": usb_adapter.usb_details().get("firmware", "V2.0.3"),
+            "hw_active_slot": usb_adapter.hw_active_slot,
+            "synced_count": len(all_items),
+            "used_count": used_count,
+            "empty_count": empty_count,
+            "total": len(filtered),
+            "slots": filtered,
+        }
+
+    @app.post("/api/usb/bank/import")
+    async def api_usb_bank_import(body: dict[str, Any]) -> dict[str, Any]:
+        """Import one or multiple cached GE200 hardware slots directly into the Studio library."""
+        raw_slots = body.get("slots")
+        if raw_slots is None and "slot" in body:
+            raw_slots = [body["slot"]]
+        if not isinstance(raw_slots, list) or not raw_slots:
+            raise HTTPException(status_code=400, detail="Expected non-empty list of hardware slot numbers")
+
+        imported: list[dict[str, Any]] = []
+        missing: list[int] = []
+        for s in raw_slots:
+            slot_num = max(1, min(200, int(s)))
+            hw_data = usb_adapter.get_hw_cached_preset(slot_num)
+            if hw_data is None:
+                missing.append(slot_num)
+                continue
+            rec, updated = store.upsert_pulled_preset(slot_num, hw_data)
+            imported.append({"slot": slot_num, "id": rec.id, "name": rec.data.name, "updated": updated})
+
+        if not imported:
+            raise HTTPException(status_code=404, detail=f"Requested hardware slot(s) not cached: {missing}")
+
+        await _broadcast_state("usb_bank_imported", {"count": len(imported), "slots": [x["slot"] for x in imported]})
+        return {"imported": imported, "count": len(imported), "missing": missing}
+
+    @app.get("/api/usb/bank/backup.zip")
+    async def api_usb_bank_backup_zip(
+        only_used: bool = Query(False, description="When true, skip EMPTY slots in the backup archive"),
+    ) -> Response:
+        """Build and download a ZIP backup containing verified .mo files + manifest.json for GE200 hardware slots."""
+        snapshot = usb_adapter.get_hw_bank_snapshot()
+        if not snapshot:
+            raise HTTPException(status_code=400, detail="No GE200 hardware presets synced yet. Connect USB and wait for sync.")
+
+        saved_slots = {p.slot for p in store.presets.values() if p.id != LIVE_MIRROR_ID}
+        selected = [
+            (slot, data)
+            for slot, data in snapshot
+            if not (only_used and is_empty_hw_slot_name(str(data.get("name", ""))))
+        ]
+        if not selected:
+            raise HTTPException(status_code=400, detail="No matching non-empty hardware presets to back up.")
+
+        buf = io.BytesIO()
+        usb_info = usb_adapter.usb_details()
+        manifest_slots: list[dict[str, Any]] = []
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for slot, data in selected:
+                mo_bytes = encode_mo(data)
+                filename = format_mooer_filename(slot, str(data.get("name", "UNTITLED")))
+                zf.writestr(f"presets/{filename}", mo_bytes)
+                summary = _summarize_hw_slot(slot, data, saved_slots)
+                summary["filename"] = f"presets/{filename}"
+                manifest_slots.append(summary)
+
+            manifest = {
+                "exported_at": datetime.now(timezone.utc).isoformat(),
+                "device": "Mooer GE200",
+                "firmware": usb_info.get("firmware", "V2.0.3"),
+                "serial": usb_info.get("serial", ""),
+                "only_used": only_used,
+                "preset_count": len(manifest_slots),
+                "hw_user_amp_names": usb_info.get("hw_user_amp_names", []),
+                "hw_ir_names": usb_info.get("hw_ir_names", []),
+                "user_amps": [store.user_amps[s].model_dump() for s in sorted(store.user_amps.keys())],
+                "user_irs": [store.user_irs[s].model_dump() for s in sorted(store.user_irs.keys())],
+                "slots": manifest_slots,
+            }
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        kind = "Used" if only_used else "Full"
+        zip_name = f"GE200-{kind}-Backup-{stamp}.zip"
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{zip_name}"'},
+        )
+
+    @app.get("/api/usb/bank/{slot}/export.mo")
+    async def api_usb_bank_export_mo(slot: int) -> Response:
+        """Download a single cached GE200 hardware slot as a verified 2048-byte .mo file."""
+        if not 1 <= slot <= 200:
+            raise HTTPException(status_code=400, detail="GE200 slot must be 1..200")
+        hw_data = usb_adapter.get_hw_cached_preset(slot)
+        if hw_data is None:
+            raise HTTPException(status_code=404, detail=f"Hardware slot P{slot:03d} is not cached yet")
+        raw = encode_mo(hw_data)
+        filename = format_mooer_filename(slot, str(hw_data.get("name", "UNTITLED")))
+        return Response(
+            content=raw,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     # ------------------------------------------------------------------
     # Presets

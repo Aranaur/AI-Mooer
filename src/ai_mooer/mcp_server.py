@@ -10,7 +10,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 try:
@@ -443,11 +443,64 @@ def export_preset_mo(preset_id: str | None = None) -> str:
 
 @mcp.tool()
 def usb_status() -> str:
-    """Check Mooer GE200 live USB HID connection status, detected USB devices, active slot, and hardware IR names."""
+    """Check Mooer GE200 live USB HID connection status, detected USB devices, active slot, and hardware IR/AMP names."""
     live = _studio_request("GET", "/api/usb/status")
     if live is not None:
         return json.dumps(live, indent=2, ensure_ascii=False)
     return json.dumps({"error": "AI-Mooer Studio server is not running on http://127.0.0.1:8765"}, indent=2)
+
+
+@mcp.tool()
+def list_hw_presets(query: str = "", only_empty: bool = False, only_used: bool = False) -> str:
+    """Inspect all 200 preset slots currently stored on the connected Mooer GE200 hardware.
+
+    Useful for checking which slots are free (`EMPTY`) before choosing a slot number,
+    or searching existing factory/user presets on the physical pedal by name, amp, or cab.
+
+    Args:
+        query: Optional search filter (slot number like 'P154', preset name, amp, or cab).
+        only_empty: When True, list only free EMPTY slots on the GE200.
+        only_used: When True, list only non-empty slots on the GE200.
+    """
+    flt = "empty" if only_empty else ("used" if only_used else "all")
+    qs = urlencode({"q": query, "filter": flt})
+    live = _studio_request("GET", f"/api/usb/bank?{qs}")
+    if live is None or not isinstance(live, dict):
+        return json.dumps({"error": "AI-Mooer Studio server is not running on http://127.0.0.1:8765"}, indent=2)
+
+    all_empty = _studio_request("GET", "/api/usb/bank?filter=empty")
+    first_empty = (
+        [s["slot"] for s in all_empty.get("slots", [])[:12]]
+        if isinstance(all_empty, dict)
+        else []
+    )
+    compact_slots = [
+        {
+            "slot": s["slot"],
+            "name": s["name"],
+            "is_empty": s["is_empty"],
+            "is_active": s["is_active"],
+            "in_library": s["in_library"],
+            "amp": s["amp_code"] if s["amp_enabled"] else "AMP OFF",
+            "cab": s["cab_code"] if s["cab_enabled"] else "CAB OFF",
+            "enabled_blocks": s["enabled_blocks"],
+        }
+        for s in live.get("slots", [])
+    ]
+    return json.dumps(
+        {
+            "connected": live.get("connected", False),
+            "synced_count": live.get("synced_count", 0),
+            "used_count": live.get("used_count", 0),
+            "empty_count": live.get("empty_count", 0),
+            "hw_active_slot": live.get("hw_active_slot"),
+            "first_empty_slots": first_empty,
+            "matched_count": len(compact_slots),
+            "slots": compact_slots,
+        },
+        indent=2,
+        ensure_ascii=False,
+    )
 
 
 @mcp.tool()

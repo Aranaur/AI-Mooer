@@ -1536,6 +1536,169 @@ input:focus, select:focus, textarea:focus {
   color: #fb923c;
 }
 
+/* GE200 Bank Browser Modal */
+.bank-dialog {
+  width: min(1060px, 95vw);
+  max-height: 88vh;
+}
+
+.bank-head-title {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bank-stats-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(6, 182, 212, 0.14);
+  border: 1px solid rgba(6, 182, 212, 0.35);
+  color: #67e8f9;
+}
+
+.bank-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(15, 19, 28, 0.7);
+  flex-wrap: wrap;
+}
+
+.bank-search-input {
+  flex: 1;
+  min-width: 210px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--text-0);
+  font-size: 12.5px;
+}
+
+.bank-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bank-body {
+  padding: 10px 18px 16px;
+}
+
+.bank-slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bank-row {
+  display: grid;
+  grid-template-columns: 20px 54px minmax(190px, 1.35fr) minmax(170px, 1.1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.bank-row:hover {
+  border-color: var(--border-strong);
+  background: rgba(30, 36, 52, 0.9);
+}
+
+.bank-row.is-active {
+  border-color: rgba(6, 182, 212, 0.55);
+  background: linear-gradient(90deg, rgba(6, 182, 212, 0.14), rgba(24, 29, 43, 0.92) 45%);
+}
+
+.bank-row.is-empty {
+  opacity: 0.62;
+}
+
+.bank-row.is-empty:hover {
+  opacity: 0.92;
+}
+
+.bank-name-col {
+  min-width: 0;
+}
+
+.bank-name-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bank-preset-name {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text-0);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bank-gear-line {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-1);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.badge-inlib {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.bank-block-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.bank-mini-chip {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: rgba(15, 19, 28, 0.65);
+}
+
+.bank-muted {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.bank-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bank-empty-state {
+  text-align: center;
+  padding: 36px 16px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
 /* Toast */
 .toast-container {
   position: fixed;

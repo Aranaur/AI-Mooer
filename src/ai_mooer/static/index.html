@@ -127,6 +127,7 @@
             </div>
           </div>
           <div class="usb-bar-actions">
+            <button id="btn-hw-bank-modal" class="btn btn-xs btn-secondary" title="Browse all 200 GE200 hardware slots, find free EMPTY slots & download full ZIP backup">GE200 Memory</button>
             <button id="btn-usb-pull" class="btn btn-xs btn-secondary" title="Read the active preset currently on GE200 into Studio">Pull from GE200</button>
             <button id="btn-usb-push" class="btn btn-xs btn-secondary" title="Push current preset to GE200 live RAM for auditioning">Push Live</button>
             <button id="btn-usb-save-hw" class="btn btn-xs btn-primary" title="Permanently save this preset into GE200 flash slot">Save to GE200 Slot</button>
@@ -386,6 +387,35 @@
           </div>
           <div id="user-irs-grid" class="user-irs-grid"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GE200 Hardware Bank Browser (P001..P200) & ZIP Backup Modal -->
+  <div id="bank-modal" class="modal-backdrop hidden">
+    <div class="modal-dialog bank-dialog">
+      <div class="modal-header">
+        <div class="bank-head-title">
+          <h2>GE200 Hardware Memory (P001–P200)</h2>
+          <span id="bank-stats-pill" class="bank-stats-pill">Syncing…</span>
+        </div>
+        <button id="btn-close-bank-modal" class="btn btn-icon">✕</button>
+      </div>
+      <div class="bank-toolbar">
+        <input id="bank-search" class="bank-search-input" type="search" placeholder="Search P###, preset name, amp, cab, block…" />
+        <div class="segmented" id="bank-filter-group">
+          <button data-filter="all" class="seg-btn active">All (0)</button>
+          <button data-filter="used" class="seg-btn">Used (0)</button>
+          <button data-filter="empty" class="seg-btn">Empty (0)</button>
+        </div>
+        <div class="bank-toolbar-actions">
+          <button id="btn-bank-import-selected" class="btn btn-xs btn-secondary" disabled>Import Selected (0)</button>
+          <button id="btn-bank-backup-used" class="btn btn-xs btn-secondary" title="Download ZIP archive of all non-empty presets + manifest.json">Backup Used (.zip)</button>
+          <button id="btn-bank-backup-all" class="btn btn-xs btn-primary" title="Download full ZIP backup of all 200 GE200 slots (.mo) + manifest.json">Backup All 200 (.zip)</button>
+        </div>
+      </div>
+      <div class="modal-body bank-body">
+        <div id="bank-slots-list" class="bank-slots-list"></div>
       </div>
     </div>
   </div>
