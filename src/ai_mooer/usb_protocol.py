@@ -12,6 +12,7 @@ Reverse-engineered & verified against Mooer Studio GE200 For Mac V2.0.3:
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
 from typing import Any
@@ -234,7 +235,11 @@ def _pack_u16_be(vals: list[int]) -> bytes:
 
 
 def cmd_set_block_live(preset_data: dict[str, Any], block_key: str) -> bytes:
-    """Build RAM-only live update packet (`0x90..0x99`) for one effect block."""
+    """Build RAM-only live update packet (`0x90..0x99`) for one effect block.
+
+    Verified against real GE200 V2.0.4 hardware: every block packet encodes
+    `[enabled, model, p1, p2, ...]` as big-endian u16 values (enabled FIRST, model SECOND).
+    """
     blk = preset_data["blocks"][block_key]
     model = int(blk.get("model", 1))
     enabled = 1 if blk.get("enabled", False) else 0
@@ -242,33 +247,33 @@ def cmd_set_block_live(preset_data: dict[str, Any], block_key: str) -> bytes:
     p = (p + [0] * 6)[:6]
 
     if block_key == "fx":
-        return encode_frame(bytes([CMD_BLOCK_FX]) + _pack_u16_be([model, enabled, p[0], p[1], p[2], p[3]]))
+        return encode_frame(bytes([CMD_BLOCK_FX]) + _pack_u16_be([enabled, model, p[0], p[1], p[2], p[3]]))
     if block_key == "ds":
-        return encode_frame(bytes([CMD_BLOCK_DS]) + _pack_u16_be([model, enabled, p[0], p[1], p[2]]))
+        return encode_frame(bytes([CMD_BLOCK_DS]) + _pack_u16_be([enabled, model, p[0], p[1], p[2]]))
     if block_key == "amp":
-        return encode_frame(bytes([CMD_BLOCK_AMP]) + _pack_u16_be([model, enabled, p[0], p[1], p[2], p[3], p[4], p[5]]))
+        return encode_frame(bytes([CMD_BLOCK_AMP]) + _pack_u16_be([enabled, model, p[0], p[1], p[2], p[3], p[4], p[5]]))
     if block_key == "cab":
-        return encode_frame(bytes([CMD_BLOCK_CAB]) + _pack_u16_be([model, enabled, p[0], p[1], p[2], p[3]]))
+        return encode_frame(bytes([CMD_BLOCK_CAB]) + _pack_u16_be([enabled, model, p[0], p[1], p[2], p[3]]))
     if block_key == "ns":
-        return encode_frame(bytes([CMD_BLOCK_NS]) + _pack_u16_be([model, enabled, p[0], p[1], p[2]]))
+        return encode_frame(bytes([CMD_BLOCK_NS]) + _pack_u16_be([enabled, model, p[0], p[1], p[2]]))
     if block_key == "eq":
         eq_freqs = list(preset_data.get("eq_freqs") or [100, 600, 1250])
         eq_freqs = (eq_freqs + [100, 600, 1250])[:3]
         return encode_frame(
             bytes([CMD_BLOCK_EQ])
-            + _pack_u16_be([model, enabled, p[0], p[1], p[2], p[3], p[4], p[5], eq_freqs[0], eq_freqs[1], eq_freqs[2]])
+            + _pack_u16_be([enabled, model, p[0], p[1], p[2], p[3], p[4], p[5], eq_freqs[0], eq_freqs[1], eq_freqs[2]])
         )
     if block_key == "mod":
         mod_ext = int(preset_data.get("mod_ext", 200))
-        return encode_frame(bytes([CMD_BLOCK_MOD]) + _pack_u16_be([model, enabled, p[0], p[1], p[2], p[3], mod_ext]))
+        return encode_frame(bytes([CMD_BLOCK_MOD]) + _pack_u16_be([enabled, model, p[0], p[1], p[2], p[3], mod_ext]))
     if block_key == "delay":
         time_a = clamp_u16(preset_data.get("delay_time_a", 480), 40, 2500)
         time_b = clamp_u16(preset_data.get("delay_time_b", 1000), 40, 2500)
-        head = _pack_u16_be([model, enabled, p[0], p[1], time_a, p[3]])
+        head = _pack_u16_be([enabled, model, p[0], p[1], time_a, p[3]])
         tail = struct.pack(">HBB", time_b, clamp_byte(p[5], 0, 9), 0)
         return encode_frame(bytes([CMD_BLOCK_DELAY]) + head + tail)
     if block_key == "reverb":
-        return encode_frame(bytes([CMD_BLOCK_REVERB]) + _pack_u16_be([model, enabled, p[0], p[1], p[2], p[3]]))
+        return encode_frame(bytes([CMD_BLOCK_REVERB]) + _pack_u16_be([enabled, model, p[0], p[1], p[2], p[3]]))
 
     raise ValueError(f"Unknown block key: {block_key}")
 
@@ -354,10 +359,13 @@ def decode_rx_preset_dump(payload: bytes) -> tuple[int, dict[str, Any]]:
 
 
 def apply_rx_block_update(preset_data: dict[str, Any], opcode: int, payload: bytes) -> bool:
-    """Apply a live hardware block update (`0x90..0x99`, `0x89`, or `0x82`) into a preset dict."""
-    if opcode == CMD_PRESET_VOL and len(payload) >= 1:
-        preset_data["preset_vol"] = clamp_byte(payload[0], 0, 100)
-        return True
+    """Apply a live hardware block update (`0x90..0x99` or `0x82`) into a preset dict.
+
+    Note: `0x89` is a separate global hardware register (NOT per-preset `preset_vol`),
+    so it is intentionally ignored here to avoid clobbering `preset_data["preset_vol"]`.
+    """
+    if opcode == CMD_PRESET_VOL:
+        return False
     if opcode == CMD_MODULE_ONOFF and len(payload) >= 2:
         mod_id = int(payload[0])
         enabled = bool(payload[1])
@@ -369,14 +377,14 @@ def apply_rx_block_update(preset_data: dict[str, Any], opcode: int, payload: byt
     block_key = OPCODE_TO_BLOCK.get(opcode)
     if not block_key or block_key not in preset_data.get("blocks", {}):
         return False
-    # Each block packet starts with u16_be values: [model, enabled, p1, p2, ...]
+    # Each block packet starts with u16_be values: [enabled, model, p1, p2, ...]
     n_words = len(payload) // 2
     if n_words < 2:
         return False
     words = [struct.unpack_from(">H", payload, i * 2)[0] for i in range(n_words)]
     blk = preset_data["blocks"][block_key]
-    blk["model"] = int(words[0])
-    blk["enabled"] = bool(words[1])
+    blk["enabled"] = bool(words[0])
+    blk["model"] = int(words[1])
     params = list(blk.get("params") or [0] * 6)
     params = (params + [0] * 6)[:6]
 
@@ -391,10 +399,13 @@ def apply_rx_block_update(preset_data: dict[str, Any], opcode: int, payload: byt
     elif block_key == "delay" and len(words) >= 6:
         params[0] = clamp_byte(words[2])
         params[1] = clamp_byte(words[3])
-        preset_data["delay_time_a"] = clamp_u16(words[4], 40, 2500)
+        if words[4] > 0:
+            preset_data["delay_time_a"] = clamp_u16(words[4], 40, 2500)
         params[3] = clamp_byte(words[5], 0, 9)
         if len(payload) >= 15:
-            preset_data["delay_time_b"] = clamp_u16(struct.unpack_from(">H", payload, 12)[0], 40, 2500)
+            raw_time_b = struct.unpack_from(">H", payload, 12)[0]
+            if raw_time_b >= 40:
+                preset_data["delay_time_b"] = clamp_u16(raw_time_b, 40, 2500)
             params[5] = clamp_byte(payload[14], 0, 9)
     else:
         for i, val in enumerate(words[2:8]):
@@ -405,10 +416,14 @@ def apply_rx_block_update(preset_data: dict[str, Any], opcode: int, payload: byt
 
 
 def parse_handshake_reply(report: bytes) -> dict[str, str] | None:
-    """Check whether a raw 64-byte HID Input report is the GE200 handshake banner."""
-    if len(report) < 24:
+    """Check whether a raw 64-byte HID Input report is a GE200 version banner (`0x10` or `0x84`)."""
+    if len(report) < 16:
         return None
-    if b"MOOER_GE200" in report:
-        ver_raw = report[7:12].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
-        return {"device": "MOOER_GE200", "firmware": ver_raw or "2.0"}
-    return None
+    marker = b"MOOER_GE200"
+    idx = report.find(marker)
+    if idx == -1:
+        return None
+    prefix = report[max(0, idx - 8) : idx]
+    match = re.search(rb"(\d+\.\d+(?:\.\d+)?)", prefix)
+    ver = match.group(1).decode("ascii") if match else "2.0"
+    return {"device": "MOOER_GE200", "firmware": ver}

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 try:
@@ -32,10 +33,17 @@ def _root_dir() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _studio_client(timeout: float = 4.0) -> httpx.Client:
+    """Create an httpx.Client for STUDIO_URL, bypassing system HTTP_PROXY for loopback hosts."""
+    host = (urlparse(STUDIO_URL).hostname or "").lower()
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    return httpx.Client(timeout=timeout, trust_env=not is_loopback)
+
+
 def _studio_request(method: str, path: str, json_body: dict[str, Any] | None = None) -> dict[str, Any] | list[Any] | None:
     """Attempt live request to running AI-Mooer Studio server; return None if unreachable."""
     try:
-        with httpx.Client(timeout=4.0) as client:
+        with _studio_client(timeout=4.0) as client:
             resp = client.request(method, f"{STUDIO_URL}{path}", json=json_body)
             if resp.status_code < 400:
                 return resp.json()
@@ -416,7 +424,7 @@ def usb_status() -> str:
 def usb_connect() -> str:
     """Connect AI-Mooer Studio directly to Mooer GE200 over USB HID (quit Mooer Studio first)."""
     try:
-        with httpx.Client(timeout=8.0) as client:
+        with _studio_client(timeout=8.0) as client:
             resp = client.post(f"{STUDIO_URL}/api/usb/connect")
             return json.dumps(resp.json(), indent=2, ensure_ascii=False)
     except Exception as exc:
@@ -436,7 +444,7 @@ def usb_disconnect() -> str:
 def pull_from_ge200() -> str:
     """Read the currently active preset straight off the physical Mooer GE200 over USB HID into the Studio library."""
     try:
-        with httpx.Client(timeout=8.0) as client:
+        with _studio_client(timeout=8.0) as client:
             resp = client.post(f"{STUDIO_URL}/api/usb/pull")
             data = resp.json()
             if resp.status_code < 400 and "preset" in data:
@@ -457,7 +465,7 @@ def push_to_ge200(preset_id: str | None = None, full_push: bool = True) -> str:
     if not target_id:
         return json.dumps({"error": "No active preset found"})
     try:
-        with httpx.Client(timeout=8.0) as client:
+        with _studio_client(timeout=8.0) as client:
             resp = client.post(f"{STUDIO_URL}/api/usb/push/{target_id}", json={"full_push": full_push})
             return json.dumps(resp.json(), indent=2, ensure_ascii=False)
     except Exception as exc:
@@ -479,7 +487,7 @@ def save_to_ge200_slot(slot: int | None = None, preset_id: str | None = None) ->
         return json.dumps({"error": "No active preset found"})
     body = {"slot": slot} if slot is not None else {}
     try:
-        with httpx.Client(timeout=10.0) as client:
+        with _studio_client(timeout=10.0) as client:
             resp = client.post(f"{STUDIO_URL}/api/usb/save-to-hardware/{target_id}", json=body)
             return json.dumps(resp.json(), indent=2, ensure_ascii=False)
     except Exception as exc:

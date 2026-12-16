@@ -120,11 +120,16 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
                 pdata = patch["data"]
                 keys = set(pdata.keys())
                 if keys == {"preset_vol"}:
-                    usb_adapter.sync_preset_vol_live(data["preset_vol"])
+                    # 0x89 is a global hardware register (not per-preset volume); push full 512B RAM frame.
+                    usb_adapter.sync_preset_live(data, full_push=True)
                     return True
                 if keys == {"blocks"} and isinstance(pdata["blocks"], dict) and len(pdata["blocks"]) <= 2:
                     for bk in pdata["blocks"]:
                         usb_adapter.sync_block_live(data, bk)
+                    # Changing AMP model causes GE200 firmware to auto-reset CAB to the amp's default cab/mic.
+                    # Re-send CAB immediately when AMP is updated so Studio CAB/User IR settings stay intact.
+                    if "amp" in pdata["blocks"] and "cab" not in pdata["blocks"]:
+                        usb_adapter.sync_block_live(data, "cab")
                     return True
                 if keys == {"delay_time_a"} or keys == {"delay_time_b"}:
                     usb_adapter.sync_block_live(data, "delay")

@@ -128,6 +128,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         self._stalled_path: str | None = None
         self._path_fail_counts: dict[str, int] = {}
         self._caffeinate_proc: subprocess.Popen | None = None
+        self._win_keep_awake = False
         self._parser = StreamFrameParser()
 
         # Cached state pulled from hardware
@@ -251,7 +252,9 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             "connected": self.is_connected,
             "reconnecting": bool(self._want_connected and not self.is_connected and not self._stalled_path),
             "needs_replug": bool(self._stalled_path is not None and not self.is_connected),
-            "keep_awake": bool(self._caffeinate_proc is not None and self._caffeinate_proc.poll() is None),
+            "keep_awake": bool(
+                self._win_keep_awake or (self._caffeinate_proc is not None and self._caffeinate_proc.poll() is None)
+            ),
             "live_sync": self._live_sync,
             "auto_audition": self._auto_audition,
             "firmware": self._firmware,
@@ -270,22 +273,40 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         }
 
     def _start_keep_awake(self) -> None:
-        """Prevent macOS idle sleep while actively connected to GE200 USB (lid close still sleeps normally)."""
-        if sys.platform != "darwin":
-            return
-        if self._caffeinate_proc is not None and self._caffeinate_proc.poll() is None:
-            return
-        if os.path.exists("/usr/bin/caffeinate"):
+        """Prevent host idle sleep while actively connected to GE200 USB."""
+        if sys.platform == "darwin":
+            if self._caffeinate_proc is not None and self._caffeinate_proc.poll() is None:
+                return
+            if os.path.exists("/usr/bin/caffeinate"):
+                try:
+                    self._caffeinate_proc = subprocess.Popen(
+                        ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                except Exception as exc:
+                    log.debug("Could not start caffeinate: %s", exc)
+        elif sys.platform == "win32":
             try:
-                self._caffeinate_proc = subprocess.Popen(
-                    ["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                import ctypes
+
+                ES_CONTINUOUS = 0x80000000
+                ES_SYSTEM_REQUIRED = 0x00000001
+                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+                self._win_keep_awake = True
             except Exception as exc:
-                log.debug("Could not start caffeinate: %s", exc)
+                log.debug("Could not set Windows execution state: %s", exc)
 
     def _stop_keep_awake(self) -> None:
+        if self._win_keep_awake and sys.platform == "win32":
+            self._win_keep_awake = False
+            try:
+                import ctypes
+
+                ES_CONTINUOUS = 0x80000000
+                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+            except Exception as exc:
+                log.debug("Could not clear Windows execution state: %s", exc)
         proc = self._caffeinate_proc
         self._caffeinate_proc = None
         if proc is not None and proc.poll() is None:
@@ -317,7 +338,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                 self._last_error = "No Mooer GE200 found on USB. Check cable/power."
                 raise RuntimeError(self._last_error)
 
-            target = devs[0]
+            target = next((d for d in devs if d.get("interface_number") == 3), devs[0])
             target_path_str = (
                 target["path"].decode("utf-8", errors="ignore")
                 if isinstance(target.get("path"), bytes)
@@ -328,10 +349,11 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                 dev.open_path(target["path"])
                 dev.set_nonblocking(False)
             except Exception as exc:
-                self._last_error = (
-                    f"Could not open GE200 USB HID ({exc}). "
-                    "Make sure Mooer Studio is completely quit (Cmd+Q) and macOS Input Monitoring allows terminal/Python."
-                )
+                if sys.platform == "darwin":
+                    hint = "Make sure Mooer Studio is completely quit (Cmd+Q) and macOS Input Monitoring allows terminal/Python."
+                else:
+                    hint = "Make sure Mooer Studio is completely closed and no other app is holding the GE200 HID interface."
+                self._last_error = f"Could not open GE200 USB HID ({exc}). {hint}"
                 raise RuntimeError(self._last_error) from exc
 
             self._dev = dev
@@ -376,7 +398,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                     if fails >= 2:
                         self._stalled_path = target_path_str
                     self._last_error = (
-                        "GE200 USB HID endpoint froze during Mac sleep (GE200 9V STM32 firmware quirk). "
+                        "GE200 USB HID endpoint froze during system sleep (GE200 9V STM32 firmware quirk). "
                         "Power-cycle the GE200 (unplug/replug 9V power) — AI-Mooer will reconnect automatically once it boots."
                     )
                 else:
@@ -429,7 +451,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                         "usb_disconnected",
                         {"error": self._last_error, "reconnecting": self._want_connected},
                     )
-                raise RuntimeError("HID write failed (device disconnected or Mac woke from sleep)")
+                raise RuntimeError("HID write failed (device disconnected or system woke from sleep)")
 
     def _send_frame(self, frame: bytes, inter_chunk_delay: float = 0.004) -> None:
         reports = chunk_hid_reports(frame, include_report_id=True)
@@ -454,7 +476,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                 now_wall = time.time()
                 now_mono = time.monotonic()
                 if self._detect_sleep_gap(last_wall, last_mono, now_wall, now_mono):
-                    disconnect_reason = "Mac woke from sleep — refreshing USB HID connection…"
+                    disconnect_reason = "System woke from sleep — refreshing USB HID connection…"
                     log.info(disconnect_reason)
                     break
                 last_wall = now_wall
@@ -612,7 +634,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                     self.on_hardware_event("hw_ir_names", {"ir_names": self.hw_ir_names})
             except Exception as exc:
                 log.warning("Failed to decode RX 0x85 IR names: %s", exc)
-        elif op in OPCODE_TO_BLOCK or op in (CMD_PRESET_VOL, CMD_MODULE_ONOFF):
+        elif op in OPCODE_TO_BLOCK or op == CMD_MODULE_ONOFF:
             if self.hw_active_preset is not None:
                 apply_rx_block_update(self.hw_active_preset, op, frame.payload)
                 self._log_rx(f"0x{op:02x} live_edit")
@@ -705,9 +727,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             self._send_frame(cmd_push_full_preset(preset_data), inter_chunk_delay=0.005)
             return
 
-        # Safe RAM-only full sync (all 9 blocks + volume + CTRL)
-        self._send_frame(cmd_set_preset_vol(preset_data.get("preset_vol", 100)))
-        time.sleep(0.01)
+        # Safe RAM-only full sync (all 9 blocks + CTRL; note: 0x89 is NOT preset_vol, use full_push=True for vol/chain)
         for key in ("fx", "ds", "amp", "cab", "ns", "eq", "mod", "delay", "reverb"):
             self._send_frame(cmd_set_block_live(preset_data, key))
             time.sleep(0.01)

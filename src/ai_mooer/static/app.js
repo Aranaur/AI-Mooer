@@ -84,7 +84,7 @@ function applyServerState(payload) {
   } else if (payload.reason === "usb_reconnected") {
     toast("Auto-reconnected to Mooer GE200!");
   } else if (payload.reason === "usb_needs_replug") {
-    toast("GE200 USB froze during Mac sleep — reboot GE200 power (9V) to auto-reconnect");
+    toast("GE200 USB froze during system sleep — reboot GE200 power (9V) to auto-reconnect");
   } else if (payload.reason === "usb_hotplug" && payload.meta?.detected) {
     toast("Mooer GE200 detected on USB");
   } else if (payload.reason === "usb_disconnected" && payload.meta?.error) {
@@ -241,13 +241,13 @@ function renderTopbar() {
   } else if (state.usb?.needs_replug) {
     usbBtn.className = "status-pill status-usb-btn usb-replug";
     usbText.textContent = "Reboot GE200 Power (Auto-Reconnects)";
-    usbBtn.title = state.usb.last_error || "GE200 HID endpoint froze during Mac sleep. Power-cycle GE200 (9V) — Studio reconnects automatically once it boots.";
+    usbBtn.title = state.usb.last_error || "GE200 HID endpoint froze during system sleep. Power-cycle GE200 (9V) — Studio reconnects automatically once it boots.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
   } else if (state.usb?.reconnecting) {
     usbBtn.className = "status-pill status-usb-btn usb-detected";
     usbText.textContent = "Reconnecting USB… (Cancel)";
-    usbBtn.title = state.usb.last_error || "Waiting for GE200 after Mac wake or cable replug. Click to cancel.";
+    usbBtn.title = state.usb.last_error || "Waiting for GE200 after system wake or cable replug. Click to cancel.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
   } else if (state.usb?.detected_devices?.length > 0) {

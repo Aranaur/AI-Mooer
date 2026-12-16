@@ -115,3 +115,12 @@ def test_mcp_tools_local_fallback(tmp_path: Path, monkeypatch):
         )
     )
     assert tweaked["preset"]["data"]["blocks"]["amp"]["params"][0] == 65
+
+
+def test_mcp_studio_client_bypasses_proxy_for_loopback(monkeypatch):
+    monkeypatch.setattr(mcp_server, "STUDIO_URL", "http://127.0.0.1:8765")
+    with mcp_server._studio_client() as client:
+        assert client._trust_env is False
+    monkeypatch.setattr(mcp_server, "STUDIO_URL", "https://studio.example.com")
+    with mcp_server._studio_client() as client:
+        assert client._trust_env is True

@@ -11,6 +11,7 @@ from ai_mooer.server import create_app
 from ai_mooer.usb_protocol import (
     CMD_ACTIVE_SLOT,
     CMD_BLOCK_AMP,
+    CMD_BLOCK_DELAY,
     CMD_CURRENT_PRESET,
     CMD_FULL_PRESET_PUSH,
     CMD_IR_NAMES,
@@ -131,6 +132,16 @@ def test_decode_rx_ir_names_and_handshake_banner():
     info = parse_handshake_reply(bytes(banner))
     assert info == {"device": "MOOER_GE200", "firmware": "2.0"}
 
+    # Verified real GE200 V2.0.4 HID replies: 0x10 (offset 12) and 0x84 (offset 11)
+    rep_0x10 = bytes.fromhex(
+        "18 aa 55 12 00 10 84 32 2e 30 2e 34 4d 4f 4f 45 52 5f 47 45 32 30 30 60 25"
+    ) + bytes(39)
+    rep_0x84 = bytes.fromhex(
+        "17 aa 55 11 00 84 32 2e 30 2e 34 4d 4f 4f 45 52 5f 47 45 32 30 30 7c ad"
+    ) + bytes(40)
+    assert parse_handshake_reply(rep_0x10) == {"device": "MOOER_GE200", "firmware": "2.0.4"}
+    assert parse_handshake_reply(rep_0x84) == {"device": "MOOER_GE200", "firmware": "2.0.4"}
+
 
 def test_usb_status_api_endpoint(tmp_path: Path):
     app = create_app(root_dir=tmp_path)
@@ -153,16 +164,38 @@ def test_rx_preset_dump_0xA9_and_live_block_update():
     assert decoded["name"] == "BEST TIMES"
     assert decoded["blocks"]["amp"]["model"] == 21
 
-    # Simulate live hardware knob turn on AMP via 0x93
+    # Verify live block wire format matches real GE200 V2.0.4: [enabled, model, p1, p2, ...]
     preset_copy = dict(decoded)
-    preset_copy["blocks"]["amp"]["params"][0] = 88
+    preset_copy["blocks"]["amp"] = {"model": 32, "enabled": True, "params": [88, 37, 36, 52, 64, 82]}
     amp_frame = cmd_set_block_live(preset_copy, "amp")
     amp_payload = amp_frame[5:-2]
+    # First two u16_be words must be enabled=1, model=32 (NOT swapped!)
+    assert amp_payload[:4] == bytes.fromhex("00 01 00 20")
     assert apply_rx_block_update(decoded, CMD_BLOCK_AMP, amp_payload) is True
+    assert decoded["blocks"]["amp"]["enabled"] is True
+    assert decoded["blocks"]["amp"]["model"] == 32
     assert decoded["blocks"]["amp"]["params"][0] == 88
 
-    assert apply_rx_block_update(decoded, CMD_PRESET_VOL, bytes([73])) is True
-    assert decoded["preset_vol"] == 73
+    # Disabled block must preserve enabled=False and exact model ID
+    ns_frame = cmd_set_block_live(
+        {**preset_copy, "blocks": {**preset_copy["blocks"], "ns": {"model": 2, "enabled": False, "params": [20, 30, 20, 0, 0, 0]}}},
+        "ns",
+    )
+    assert ns_frame[5:9] == bytes.fromhex("00 00 00 02")
+
+    # Single-tap delay RX with 0x0000 in delay_time_b must NOT clamp existing delay_time_b down to 40
+    decoded["delay_time_b"] = 990
+    real_delay_rx = bytes.fromhex("00 01 00 02 00 1c 00 1a 01 ef 00 00 00 00 00 00")
+    assert apply_rx_block_update(decoded, CMD_BLOCK_DELAY, real_delay_rx) is True
+    assert decoded["blocks"]["delay"]["enabled"] is True
+    assert decoded["blocks"]["delay"]["model"] == 2
+    assert decoded["delay_time_a"] == 495
+    assert decoded["delay_time_b"] == 990
+
+    # RX 0x89 (global hardware register) must NOT clobber preset_vol!
+    decoded["preset_vol"] = 100
+    assert apply_rx_block_update(decoded, CMD_PRESET_VOL, bytes([0])) is False
+    assert decoded["preset_vol"] == 100
 
 
 def test_bulk_delete_and_smart_pull_upsert(tmp_path: Path):
