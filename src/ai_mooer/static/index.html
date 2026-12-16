@@ -191,6 +191,7 @@
         <section id="block-editor" class="block-editor card">
           <div class="editor-header">
             <div class="editor-title-group">
+              <div id="editor-gear-hero" class="editor-gear-hero" aria-hidden="true"></div>
               <span id="editor-block-pill" class="block-pill">AMP</span>
               <label class="power-toggle" title="Enable / Bypass this block">
                 <input id="editor-block-enabled" type="checkbox" />
@@ -199,6 +200,7 @@
               </label>
               <div class="model-picker-wrap" id="model-picker-wrap">
                 <button id="editor-model-trigger" type="button" class="model-picker-trigger" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="editor-model-trigger-icon" class="mp-trigger-icon" aria-hidden="true"></span>
                   <span id="editor-model-trigger-text" class="model-picker-trigger-text">Select Model</span>
                   <span class="model-picker-caret">▾</span>
                 </button>
@@ -220,7 +222,7 @@
 
           <!-- Interactive EQ Curve (shown only when EQ block is selected) -->
           <div id="eq-visualizer-wrap" class="eq-visualizer-wrap hidden">
-            <svg id="eq-curve-svg" viewBox="0 0 720 170" preserveAspectRatio="none"></svg>
+            <svg id="eq-curve-svg" viewBox="0 0 720 154"></svg>
           </div>
 
           <!-- Knobs & Controls Grid -->

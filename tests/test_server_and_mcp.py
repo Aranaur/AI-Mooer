@@ -21,6 +21,7 @@ def test_api_lifecycle_and_mo_export(tmp_path: Path):
     assert len(cat["models"]["amp"]) == 65  # 55 stock + 10 User AMPs
     assert len(cat["models"]["cab"]) == 36  # 26 stock + 10 User IRs
     assert len(cat["models"]["ds"]) == 20
+    assert client.get("/static/gear-visuals.js").status_code == 200
 
     # Create preset
     res = client.post(

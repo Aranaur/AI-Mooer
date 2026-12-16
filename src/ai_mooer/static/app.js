@@ -1,5 +1,14 @@
 /* AI-Mooer GE200 Studio — Interactive Dark Studio Frontend (ESM, Zero-Build) */
 
+import {
+  getGearVisual,
+  renderCabStageConeSvg,
+  renderGearSvg,
+  renderKnobSvg,
+  renderMicSvg,
+  renderTubeSvg,
+} from "./gear-visuals.js";
+
 const state = {
   catalog: null,
   presets: [],
@@ -88,6 +97,13 @@ function getUserIR(slot) {
 
 function getUserAmp(slot) {
   return state.userAmps.find((u) => u.slot === slot) || { slot, name: "", prototype: "", gain_style: "", description: "" };
+}
+
+function getGearCtx(blockKey, modelId) {
+  const id = Number(modelId) || 1;
+  if (blockKey === "amp" && id >= 56) return { userAmp: getUserAmp(id - 55) };
+  if (blockKey === "cab" && id >= 27) return { userIr: getUserIR(id - 26) };
+  return {};
 }
 
 function pulseHwBadge() {
@@ -409,6 +425,8 @@ function renderSidebar() {
     card.className = `preset-card ${p.id === state.activePresetId ? "active" : ""} ${isLiveMirror ? "preset-card-live" : ""} ${state.selectMode && isChecked ? "bulk-selected" : ""}`;
     const ampModelId = p.data.blocks.amp?.model;
     const cabModelId = p.data.blocks.cab?.model;
+    const ampEnabled = !!p.data.blocks.amp?.enabled;
+    const cabEnabled = !!p.data.blocks.cab?.enabled;
     const ampM = getModelDef("amp", ampModelId);
     const cabM = getModelDef("cab", cabModelId);
     const userAmpName = ampModelId >= 56 ? getUserAmp(ampModelId - 55).name : "";
@@ -416,8 +434,10 @@ function renderSidebar() {
     const metaLine = isLiveMirror
       ? "GE200 Live Mirror • Click Pull to save"
       : [p.artist, p.song].filter(Boolean).join(" — ") || p.song_set || "Custom Patch";
-    const ampText = p.data.blocks.amp?.enabled ? userAmpName || ampM?.code || "AMP" : "AMP OFF";
-    const cabText = p.data.blocks.cab?.enabled ? userIrName || cabM?.code || "CAB" : "CAB OFF";
+    const ampText = ampEnabled ? userAmpName || ampM?.code || "AMP" : "AMP OFF";
+    const cabText = cabEnabled ? userIrName || cabM?.code || "CAB" : "CAB OFF";
+    const ampIcon = renderGearSvg("amp", ampModelId, getGearCtx("amp", ampModelId), { enabled: ampEnabled, size: "mini" });
+    const cabIcon = renderGearSvg("cab", cabModelId, getGearCtx("cab", cabModelId), { enabled: cabEnabled, size: "mini" });
 
     card.innerHTML = `
       <div class="preset-card-top">
@@ -428,7 +448,10 @@ function renderSidebar() {
         ${!state.selectMode ? `<button class="preset-card-del" title="Delete preset">✕</button>` : ""}
       </div>
       <div class="preset-card-meta">${escapeHtml(metaLine)}</div>
-      <div class="preset-card-gear">${escapeHtml(ampText)} → ${escapeHtml(cabText)}</div>
+      <div class="preset-card-gear-row">
+        <span class="preset-gear-thumbs">${ampIcon}${cabIcon}</span>
+        <span class="preset-card-gear">${escapeHtml(ampText)} → ${escapeHtml(cabText)}</span>
+      </div>
     `;
 
     if (state.selectMode) {
@@ -509,9 +532,15 @@ function renderSignalChain() {
       }
     }
 
+    const gearCtx = getGearCtx(key, blk.model);
+    const visual = getGearVisual(key, blk.model, gearCtx);
+    const gearSvg = renderGearSvg(key, blk.model, gearCtx, { enabled: blk.enabled, size: "chain" });
+
     const tile = document.createElement("div");
-    tile.className = `chain-tile ${state.selectedBlock === key ? "selected" : ""} ${blk.enabled ? "" : "bypassed"}`;
+    tile.className = `chain-tile ${state.selectedBlock === key ? "selected" : ""} ${blk.enabled ? "is-active" : "bypassed"}`;
     tile.style.setProperty("--block-color", def.color);
+    tile.style.setProperty("--gear-accent", visual.accent || def.color);
+    tile.style.setProperty("--gear-tint", visual.faceTint || "rgba(255,255,255,0.03)");
     tile.draggable = true;
     tile.dataset.key = key;
 
@@ -519,12 +548,15 @@ function renderSignalChain() {
     tile.innerHTML = `
       <div class="tile-top">
         <span class="tile-label">${escapeHtml(def.label)}</span>
-        <button class="tile-led ${blk.enabled ? "on" : ""}" title="Toggle ${escapeHtml(def.label)} ON/OFF"></button>
+        <div class="tile-top-right">
+          ${isCtrl ? '<span class="tile-ctrl-tag">CTRL</span>' : ""}
+          <button class="tile-led ${blk.enabled ? "on" : ""}" title="Toggle ${escapeHtml(def.label)} ON/OFF"></button>
+        </div>
       </div>
-      <div class="tile-code">${escapeHtml(codeLabel)}</div>
-      <div class="tile-proto">${escapeHtml(protoLabel)}</div>
-      <div class="tile-badges">
-        ${isCtrl ? '<span class="tile-ctrl-tag">CTRL</span>' : ""}
+      <div class="tile-visual" title="${escapeHtml(protoLabel || codeLabel)}">${gearSvg}</div>
+      <div class="tile-footer">
+        <div class="tile-code">${escapeHtml(codeLabel)}</div>
+        <div class="tile-proto">${escapeHtml(protoLabel)}</div>
       </div>
     `;
 
@@ -672,8 +704,10 @@ function renderModelPickerList(query = "") {
         .slice(0, 3)
         .map((t) => `<span class="mp-tag">${escapeHtml(t)}</span>`)
         .join("");
+      const thumbSvg = renderGearSvg(key, m.id, getGearCtx(key, m.id), { enabled: true, size: "mini" });
       return `
         <button type="button" class="model-picker-item ${isSelected ? "is-selected" : ""} ${isHighlighted ? "is-highlighted" : ""} ${isUser ? "is-user" : ""}" data-model-id="${m.id}" data-idx="${idx}" role="option" aria-selected="${isSelected}">
+          <span class="mp-thumb" aria-hidden="true">${thumbSvg}</span>
           <span class="mp-id">#${String(m.id).padStart(2, "0")}</span>
           <div class="mp-main">
             <div class="mp-top">
@@ -730,6 +764,30 @@ function renderBlockEditor() {
   const def = getBlockDef(key);
   const blk = p.data.blocks[key];
   const model = getModelDef(key, blk.model);
+  const gearCtx = getGearCtx(key, blk.model);
+  const visual = getGearVisual(key, blk.model, gearCtx);
+
+  // Adaptive Dark Studio Hardware faceplate tinting on Block Editor
+  const editorCard = document.getElementById("block-editor");
+  if (editorCard) {
+    editorCard.style.setProperty("--editor-accent", visual.accent || def.color);
+    editorCard.style.setProperty("--editor-tint", visual.faceTint || "rgba(255,255,255,0.04)");
+    editorCard.style.setProperty("--editor-trim", visual.trim || def.color);
+    editorCard.classList.toggle("editor-bypassed", !blk.enabled);
+  }
+  const isGraphicEq = key === "eq" && blk.model >= 1 && blk.model <= 3;
+  const usesHardwareStage = key !== "cab" && !isGraphicEq;
+
+  const heroWrap = document.getElementById("editor-gear-hero");
+  if (heroWrap) {
+    if (usesHardwareStage) {
+      heroWrap.classList.add("hidden");
+      heroWrap.innerHTML = "";
+    } else {
+      heroWrap.classList.remove("hidden");
+      heroWrap.innerHTML = renderGearSvg(key, blk.model, gearCtx, { enabled: blk.enabled, size: "hero" });
+    }
+  }
 
   const pill = document.getElementById("editor-block-pill");
   pill.textContent = def.label;
@@ -742,10 +800,15 @@ function renderBlockEditor() {
     blk.enabled = enabledChk.checked;
     document.getElementById("editor-block-state-text").textContent = blk.enabled ? "ON" : "BYPASS";
     renderSignalChain();
+    renderBlockEditor();
     patchActivePreset({ data: { blocks: { [key]: { enabled: blk.enabled } } } }, true);
   };
 
-  // Searchable dual-named model trigger button
+  // Searchable dual-named model trigger button with mini SVG gear icon
+  const triggerIcon = document.getElementById("editor-model-trigger-icon");
+  if (triggerIcon) {
+    triggerIcon.innerHTML = renderGearSvg(key, blk.model, gearCtx, { enabled: blk.enabled, size: "mini" });
+  }
   const triggerText = document.getElementById("editor-model-trigger-text");
   if (triggerText && model) {
     const info = getModelDisplayInfo(key, model);
@@ -819,6 +882,8 @@ function renderBlockEditor() {
   // Controls grid
   const controls = document.getElementById("editor-controls");
   controls.innerHTML = "";
+  controls.classList.toggle("controls-eq-faders", isGraphicEq);
+  controls.classList.toggle("controls-hardware-mode", usesHardwareStage);
 
   if (key === "amp" && blk.model >= 56) {
     const ua = getUserAmp(blk.model - 55);
@@ -840,6 +905,53 @@ function renderBlockEditor() {
     controls.appendChild(banner);
   }
 
+  // Interactive CAB + Draggable Mic & Power Tube Stage
+  if (key === "cab") {
+    controls.appendChild(createCabInteractiveStage(p, blk, visual));
+    return;
+  }
+
+  const knobAccent = visual.accent || def.color;
+  if (isGraphicEq) {
+    for (const param of model?.params || []) {
+      const currentVal = readParamValue(p, key, param);
+      controls.appendChild(createEqFader(p, key, knobAccent, param, currentVal));
+    }
+    return;
+  }
+
+  // Full-width 2-part Hardware Stage: [Left Gear Showcase Unit] + [Right Symmetrical Faceplate Knob Bay]
+  const stage = document.createElement("div");
+  stage.className = "editor-hardware-stage";
+
+  const info = model ? getModelDisplayInfo(key, model) : { code: def.label, proto: "" };
+  const showcase = document.createElement("button");
+  showcase.type = "button";
+  showcase.className = `editor-rig-showcase ${blk.enabled ? "is-on" : "is-off"}`;
+  showcase.title = `Click to toggle ${info.code} ON / BYPASS`;
+  showcase.innerHTML = `
+    <div class="showcase-top">
+      <span class="showcase-family">${escapeHtml(visual.family || def.label)}</span>
+      <span class="showcase-led ${blk.enabled ? "on" : ""}"></span>
+    </div>
+    <div class="showcase-svg-box">${renderGearSvg(key, blk.model, gearCtx, { enabled: blk.enabled, size: "hero" })}</div>
+    <div class="showcase-foot">
+      <span class="showcase-code">${escapeHtml(info.code)}</span>
+      <span class="showcase-state">${blk.enabled ? "ACTIVE" : "BYPASSED"}</span>
+    </div>
+  `;
+  showcase.onclick = () => {
+    blk.enabled = !blk.enabled;
+    renderSignalChain();
+    renderBlockEditor();
+    patchActivePreset({ data: { blocks: { [key]: { enabled: blk.enabled } } } }, true, true);
+  };
+
+  const faceplate = document.createElement("div");
+  faceplate.className = "editor-faceplate-bay";
+  const knobsGrid = document.createElement("div");
+  knobsGrid.className = "faceplate-knobs-grid";
+
   for (const param of model?.params || []) {
     const currentVal = readParamValue(p, key, param);
     if (param.options && param.options.length > 0) {
@@ -860,11 +972,283 @@ function renderBlockEditor() {
       card.querySelector("select").onchange = (e) => {
         writeParamValue(p, key, param, Number(e.target.value), true);
       };
-      controls.appendChild(card);
+      knobsGrid.appendChild(card);
     } else {
-      controls.appendChild(createRotaryKnob(p, key, def.color, param, currentVal));
+      knobsGrid.appendChild(createRotaryKnob(p, key, knobAccent, param, currentVal, visual.knobStyle));
     }
   }
+
+  faceplate.appendChild(knobsGrid);
+  stage.append(showcase, faceplate);
+  controls.appendChild(stage);
+}
+
+function createCabInteractiveStage(preset, blk, visual) {
+  const wrap = document.createElement("div");
+  wrap.className = "cab-stage-wrap";
+  const mics = state.catalog?.cab_mics || ["SM57", "U47", "U87", "NT1", "MD421", "MD441", "MXL2001", "MXL2003", "C3000", "C4000B"];
+  const tubes = state.catalog?.cab_tubes || ["OFF", "EL34", "EL84", "6L6", "6V6"];
+  const isUserIr = blk.model >= 27;
+
+  if (!isUserIr) {
+    // 1. Draggable Speaker Cone + Mic Position Stage (X = CENTER, Y = DISTANCE)
+    const coneCard = document.createElement("div");
+    coneCard.className = "cab-cone-card";
+    const coneHeader = document.createElement("div");
+    coneHeader.className = "cab-stage-head";
+    const readout = document.createElement("span");
+    readout.className = "cab-pos-readout";
+    coneHeader.innerHTML = `<span class="knob-label">MIC PLACEMENT <small>(DRAG ON CONE)</small></span>`;
+    coneHeader.appendChild(readout);
+
+    const coneHost = document.createElement("div");
+    coneHost.className = "cab-cone-host";
+    coneHost.title = "Drag horizontally for CENTER (0=center, 100=edge) • Drag vertically for DISTANCE (0=close, 100=far)";
+
+    const renderCone = () => {
+      const center = Math.max(0, Math.min(100, Number(blk.params[1] ?? 20)));
+      const dist = Math.max(0, Math.min(100, Number(blk.params[2] ?? 35)));
+      readout.textContent = `CTR ${center} • DIST ${dist}`;
+      coneHost.innerHTML = renderCabStageConeSvg(visual, center, dist);
+    };
+    renderCone();
+
+    let draggingMic = false;
+    let micUndoPending = false;
+    let micChanged = false;
+    const applyPointerToMic = (e, immediate) => {
+      const svg = coneHost.querySelector("svg");
+      if (!svg) return;
+      const rect = svg.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const svgX = ((e.clientX - rect.left) / rect.width) * 236;
+      const svgY = ((e.clientY - rect.top) / rect.height) * 168;
+      const nextCenter = Math.max(0, Math.min(100, Math.round(((svgX - 104) / 66) * 100)));
+      const nextDist = Math.max(0, Math.min(100, Math.round(((svgY - 66) / 78) * 100)));
+      if (nextCenter !== blk.params[1] || nextDist !== blk.params[2] || immediate) {
+        blk.params[1] = nextCenter;
+        blk.params[2] = nextDist;
+        micChanged = true;
+        renderCone();
+        const shouldRecord = micUndoPending;
+        micUndoPending = false;
+        patchActivePreset({ data: { blocks: { cab: { params: [...blk.params] } } } }, immediate, shouldRecord);
+      }
+    };
+
+    coneHost.addEventListener("pointerdown", (e) => {
+      draggingMic = true;
+      micUndoPending = true;
+      micChanged = false;
+      isDraggingKnob = true;
+      coneHost.setPointerCapture(e.pointerId);
+      applyPointerToMic(e, false);
+    });
+    coneHost.addEventListener("pointermove", (e) => {
+      if (!draggingMic) return;
+      applyPointerToMic(e, false);
+    });
+    const endMicDrag = (e) => {
+      if (!draggingMic) return;
+      draggingMic = false;
+      isDraggingKnob = false;
+      if (micChanged) {
+        applyPointerToMic(e, true);
+      }
+      if (pendingServerState && pendingServerState.reason !== "preset_updated") {
+        const queued = pendingServerState;
+        pendingServerState = null;
+        applyServerState(queued);
+      } else {
+        pendingServerState = null;
+      }
+    };
+    coneHost.addEventListener("pointerup", endMicDrag);
+    coneHost.addEventListener("pointercancel", endMicDrag);
+
+    coneCard.append(coneHeader, coneHost);
+    wrap.appendChild(coneCard);
+
+    // 2. Visual Microphone Silhouette & Selector
+    const micIdx = Math.max(0, Math.min(mics.length - 1, Number(blk.params[0] ?? 0)));
+    const micCard = document.createElement("div");
+    micCard.className = "cab-mic-card";
+    micCard.innerHTML = `
+      <span class="knob-label">MICROPHONE</span>
+      <div class="cab-mic-preview">
+        <span class="cab-mic-svg">${renderMicSvg(micIdx, 36)}</span>
+        <div class="cab-mic-meta">
+          <strong>${escapeHtml(mics[micIdx] || "SM57")}</strong>
+          <small>Index #${micIdx}</small>
+        </div>
+      </div>
+      <div class="cab-mic-grid">
+        ${mics
+          .map(
+            (name, idx) =>
+              `<button type="button" class="cab-mic-btn ${idx === micIdx ? "active" : ""}" data-mic="${idx}">${escapeHtml(name)}</button>`
+          )
+          .join("")}
+      </div>
+    `;
+    micCard.querySelectorAll(".cab-mic-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const nextMic = Number(btn.dataset.mic);
+        blk.params[0] = nextMic;
+        renderBlockEditor();
+        patchActivePreset({ data: { blocks: { cab: { params: [...blk.params] } } } }, true, true);
+      };
+    });
+    wrap.appendChild(micCard);
+  }
+
+  // 3. Glowing Glass Power Tube Selector (OFF / EL34 / EL84 / 6L6 / 6V6)
+  const tubeIdx = Math.max(0, Math.min(tubes.length - 1, Number(blk.params[3] ?? 0)));
+  const tubeCard = document.createElement("div");
+  tubeCard.className = "cab-tube-card";
+  tubeCard.innerHTML = `
+    <span class="knob-label">POWER AMP TUBE</span>
+    <div class="cab-tube-rack">
+      ${tubes
+        .map(
+          (tname, idx) => `
+          <button type="button" class="cab-tube-btn ${idx === tubeIdx ? "active" : ""} ${idx === 0 ? "is-off" : ""}" data-tube="${idx}" title="Power Tube: ${escapeHtml(tname)}">
+            ${idx === 0 ? `<span class="tube-off-mark">OFF</span>` : renderTubeSvg(idx === tubeIdx)}
+            <span class="tube-name">${escapeHtml(tname)}</span>
+          </button>`
+        )
+        .join("")}
+    </div>
+  `;
+  tubeCard.querySelectorAll(".cab-tube-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const nextTube = Number(btn.dataset.tube);
+      blk.params[3] = nextTube;
+      renderBlockEditor();
+      patchActivePreset({ data: { blocks: { cab: { params: [...blk.params] } } } }, true, true);
+    };
+  });
+  wrap.appendChild(tubeCard);
+  return wrap;
+}
+
+function createEqFader(preset, blockKey, accentColor, param, initialVal) {
+  let val = initialVal;
+  const card = document.createElement("div");
+  card.className = "eq-fader-card";
+
+  const label = document.createElement("span");
+  label.className = "knob-label";
+  label.textContent = param.label;
+
+  const trackWrap = document.createElement("div");
+  trackWrap.className = "eq-fader-track-wrap";
+  trackWrap.title = "Drag vertically or scroll wheel • Double-click for 0 dB";
+  trackWrap.innerHTML = `
+    <div class="eq-fader-rail">
+      <div class="eq-fader-zero"></div>
+      <div class="eq-fader-fill"></div>
+      <div class="eq-fader-thumb"></div>
+    </div>
+  `;
+
+  const fillEl = trackWrap.querySelector(".eq-fader-fill");
+  const thumbEl = trackWrap.querySelector(".eq-fader-thumb");
+  const valEl = document.createElement("span");
+  valEl.className = "knob-value";
+
+  const renderFader = () => {
+    const pct = (val - param.min_val) / Math.max(1, param.max_val - param.min_val); // 0 = -12dB (bottom), 1 = +12dB (top)
+    const topPct = (1 - pct) * 100;
+    thumbEl.style.top = `${topPct.toFixed(1)}%`;
+    fillEl.style.background = accentColor;
+    if (Math.abs(pct - 0.5) < 0.01) {
+      fillEl.style.top = "50%";
+      fillEl.style.height = "0%";
+    } else if (pct > 0.5) {
+      fillEl.style.top = `${topPct.toFixed(1)}%`;
+      fillEl.style.height = `${((pct - 0.5) * 100).toFixed(1)}%`;
+    } else {
+      fillEl.style.top = "50%";
+      fillEl.style.height = `${((0.5 - pct) * 100).toFixed(1)}%`;
+    }
+    valEl.textContent = formatParamDisplay(param, val);
+  };
+  renderFader();
+
+  let dragging = false;
+  let faderUndoPending = false;
+  let faderChanged = false;
+  const updateFromClientY = (clientY, immediate) => {
+    const rail = trackWrap.querySelector(".eq-fader-rail");
+    const rect = rail.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const pct = Math.max(0, Math.min(1, 1 - (clientY - rect.top) / rect.height));
+    const next = Math.max(param.min_val, Math.min(param.max_val, Math.round(param.min_val + pct * (param.max_val - param.min_val))));
+    if (next !== val || immediate) {
+      val = next;
+      faderChanged = true;
+      renderFader();
+      const shouldRecord = faderUndoPending;
+      faderUndoPending = false;
+      writeParamValue(preset, blockKey, param, val, immediate, shouldRecord);
+    }
+  };
+
+  trackWrap.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    faderUndoPending = true;
+    faderChanged = false;
+    isDraggingKnob = true;
+    trackWrap.setPointerCapture(e.pointerId);
+    updateFromClientY(e.clientY, false);
+  });
+  trackWrap.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    updateFromClientY(e.clientY, false);
+  });
+  const endFader = (e) => {
+    if (!dragging) return;
+    dragging = false;
+    isDraggingKnob = false;
+    if (faderChanged) updateFromClientY(e.clientY, true);
+    if (pendingServerState && pendingServerState.reason !== "preset_updated") {
+      const queued = pendingServerState;
+      pendingServerState = null;
+      applyServerState(queued);
+    } else {
+      pendingServerState = null;
+    }
+  };
+  trackWrap.addEventListener("pointerup", endFader);
+  trackWrap.addEventListener("pointercancel", endFader);
+
+  trackWrap.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const dir = e.deltaY < 0 ? 1 : -1;
+    const next = Math.max(param.min_val, Math.min(param.max_val, val + dir));
+    if (next !== val) {
+      val = next;
+      renderFader();
+      const shouldRecord = !wheelSessionActive;
+      wheelSessionActive = true;
+      clearTimeout(wheelSessionTimer);
+      wheelSessionTimer = setTimeout(() => {
+        wheelSessionActive = false;
+      }, 600);
+      writeParamValue(preset, blockKey, param, val, false, shouldRecord);
+    }
+  });
+
+  trackWrap.addEventListener("dblclick", () => {
+    if (val === param.default) return;
+    val = param.default;
+    renderFader();
+    writeParamValue(preset, blockKey, param, val, true, true);
+  });
+
+  card.append(label, trackWrap, valEl);
+  return card;
 }
 
 function readParamValue(preset, blockKey, param) {
@@ -914,7 +1298,7 @@ function formatParamDisplay(param, val) {
   return `${sign}${disp}${param.unit ? " " + param.unit : ""}`;
 }
 
-function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
+function createRotaryKnob(preset, blockKey, accentColor, param, initialVal, knobStyle = "studio") {
   let val = initialVal;
   const card = document.createElement("div");
   card.className = "knob-card";
@@ -932,27 +1316,7 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
 
   const renderSvg = () => {
     const pct = (val - param.min_val) / Math.max(1, param.max_val - param.min_val);
-    const startAngle = -135;
-    const endAngle = 135;
-    const angle = startAngle + pct * (endAngle - startAngle);
-    const rad = ((angle - 90) * Math.PI) / 180;
-    const cx = 34;
-    const cy = 34;
-    const r = 25;
-    const px = cx + (r - 6) * Math.cos(rad);
-    const py = cy + (r - 6) * Math.sin(rad);
-
-    const arcPath = describeArc(cx, cy, r, startAngle, angle);
-    const bgArc = describeArc(cx, cy, r, startAngle, endAngle);
-
-    svgWrap.innerHTML = `
-      <svg viewBox="0 0 68 68" width="68" height="68">
-        <path d="${bgArc}" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="4.5" stroke-linecap="round"/>
-        <path d="${arcPath}" fill="none" stroke="${accentColor}" stroke-width="4.5" stroke-linecap="round"/>
-        <circle cx="${cx}" cy="${cy}" r="18" fill="#171b26" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
-        <line x1="${cx}" y1="${cy}" x2="${px.toFixed(1)}" y2="${py.toFixed(1)}" stroke="#f8fafc" stroke-width="2.4" stroke-linecap="round"/>
-      </svg>
-    `;
+    svgWrap.innerHTML = renderKnobSvg(knobStyle, accentColor, pct);
     valEl.textContent = formatParamDisplay(param, val);
   };
 
@@ -1058,9 +1422,12 @@ function describeArc(cx, cy, r, startAngle, endAngle) {
 // ---------------------------------------------------------------------------
 function renderEqCurve(model, blk, eqFreqs) {
   const svg = document.getElementById("eq-curve-svg");
-  const W = 720;
-  const H = 170;
-  const midY = H / 2;
+  if (!svg || !model || !blk) return;
+  const W = Math.max(480, Math.round(svg.clientWidth || svg.parentElement?.clientWidth || 720));
+  const H = Math.max(130, Math.round(svg.clientHeight || 154));
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const midY = Math.round(H / 2);
+  const ampY = Math.round(H * 0.33);
 
   let bands = [];
   if (model.id === 1) {
@@ -1096,47 +1463,64 @@ function renderEqCurve(model, blk, eqFreqs) {
     ];
   }
 
-  const padX = 56;
-  const usableW = W - padX * 2;
+  const isGraphic = model.id >= 1 && model.id <= 3;
   const pts = bands.map((b, i) => {
-    const x = padX + (usableW * i) / Math.max(1, bands.length - 1);
-    const y = midY - (b.db / 12) * 56;
+    let x;
+    if (isGraphic) {
+      // Align each node dead-center above its corresponding .eq-fader-card column
+      const sideInset = 9; // matches 18px fader padding minus 9px visualizer border+padding
+      const gap = 10;
+      const colW = (W - sideInset * 2 - gap * (bands.length - 1)) / bands.length;
+      x = sideInset + i * (colW + gap) + colW / 2;
+    } else {
+      const padX = Math.max(70, Math.round(W * 0.14));
+      const usableW = W - padX * 2;
+      x = padX + (usableW * i) / Math.max(1, bands.length - 1);
+    }
+    const y = midY - (b.db / 12) * ampY;
     return { x, y, ...b };
   });
 
   // Smooth cubic path
-  let d = `M 0 ${midY} L ${pts[0].x} ${pts[0].y}`;
+  let d = `M 0 ${midY} C ${pts[0].x * 0.45} ${midY}, ${pts[0].x * 0.55} ${pts[0].y}, ${pts[0].x} ${pts[0].y}`;
   for (let i = 0; i < pts.length - 1; i++) {
     const p0 = pts[i];
     const p1 = pts[i + 1];
     const cx = (p0.x + p1.x) / 2;
     d += ` C ${cx} ${p0.y}, ${cx} ${p1.y}, ${p1.x} ${p1.y}`;
   }
-  d += ` L ${W} ${midY}`;
+  const last = pts[pts.length - 1];
+  d += ` C ${last.x + (W - last.x) * 0.45} ${last.y}, ${last.x + (W - last.x) * 0.55} ${midY}, ${W} ${midY}`;
 
   const area = `${d} L ${W} ${midY} L 0 ${midY} Z`;
 
   svg.innerHTML = `
     <defs>
       <linearGradient id="eqFill" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.38" />
+        <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.34" />
         <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.04" />
       </linearGradient>
     </defs>
-    <line x1="0" y1="${midY - 56}" x2="${W}" y2="${midY - 56}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>
+    <line x1="0" y1="${midY - ampY}" x2="${W}" y2="${midY - ampY}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>
     <line x1="0" y1="${midY}" x2="${W}" y2="${midY}" stroke="rgba(255,255,255,0.18)"/>
-    <line x1="0" y1="${midY + 56}" x2="${W}" y2="${midY + 56}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>
-    <text x="10" y="${midY - 52}" fill="#7b879e" font-size="10">+12dB</text>
-    <text x="10" y="${midY - 4}" fill="#7b879e" font-size="10">0dB</text>
-    <text x="10" y="${midY + 64}" fill="#7b879e" font-size="10">-12dB</text>
+    <line x1="0" y1="${midY + ampY}" x2="${W}" y2="${midY + ampY}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="4 4"/>
+    <text x="10" y="${midY - ampY - 4}" fill="#7b879e" font-size="10.5" font-family="ui-monospace, monospace">+12dB</text>
+    <text x="10" y="${midY - 5}" fill="#7b879e" font-size="10.5" font-family="ui-monospace, monospace">0dB</text>
+    <text x="10" y="${midY + ampY + 12}" fill="#7b879e" font-size="10.5" font-family="ui-monospace, monospace">-12dB</text>
+    ${pts
+      .map(
+        (pt) =>
+          `<line x1="${pt.x.toFixed(1)}" y1="${midY - ampY}" x2="${pt.x.toFixed(1)}" y2="${H - 22}" stroke="rgba(148,163,184,0.09)" stroke-dasharray="2 3"/>`
+      )
+      .join("")}
     <path d="${area}" fill="url(#eqFill)" />
-    <path d="${d}" fill="none" stroke="#60a5fa" stroke-width="2.6" />
+    <path d="${d}" fill="none" stroke="#60a5fa" stroke-width="2.4" />
     ${pts
       .map(
         (pt) => `
-      <circle cx="${pt.x}" cy="${pt.y}" r="5.5" fill="#1d4ed8" stroke="#93c5fd" stroke-width="2"/>
-      <text x="${pt.x}" y="${H - 10}" text-anchor="middle" fill="#b4bfd4" font-size="10.5">${escapeHtml(pt.label)}</text>
-      <text x="${pt.x}" y="${pt.y - 10}" text-anchor="middle" fill="#e2e8f0" font-size="10">${pt.db > 0 ? "+" : ""}${pt.db}dB</text>
+      <circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="5" fill="#1d4ed8" stroke="#93c5fd" stroke-width="2"/>
+      <text x="${pt.x.toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="#b4bfd4" font-size="11" font-family="ui-monospace, monospace">${escapeHtml(pt.label)}</text>
+      <text x="${pt.x.toFixed(1)}" y="${(pt.y - 10).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">${pt.db > 0 ? "+" : ""}${pt.db}dB</text>
     `
       )
       .join("")}
@@ -1460,6 +1844,8 @@ function renderBankModal() {
 
     const ampLabel = item.amp_enabled ? item.amp_code : "AMP OFF";
     const cabLabel = item.cab_enabled ? item.cab_code : "CAB OFF";
+    const ampIcon = renderGearSvg("amp", item.amp_id, getGearCtx("amp", item.amp_id), { enabled: item.amp_enabled, size: "mini" });
+    const cabIcon = renderGearSvg("cab", item.cab_id, getGearCtx("cab", item.cab_id), { enabled: item.cab_enabled, size: "mini" });
     const chipsHtml = (item.enabled_blocks || [])
       .map((bk) => {
         const bdef = getBlockDef(bk);
@@ -1477,7 +1863,10 @@ function renderBankModal() {
           ${isActive ? `<span class="section-badge badge-live">ON PEDAL</span>` : ""}
           ${item.in_library ? `<span class="section-badge badge-inlib">IN LIB</span>` : ""}
         </div>
-        <div class="bank-gear-line">${escapeHtml(ampLabel)} → ${escapeHtml(cabLabel)}</div>
+        <div class="bank-gear-line">
+          <span class="bank-gear-thumbs">${ampIcon}${cabIcon}</span>
+          <span>${escapeHtml(ampLabel)} → ${escapeHtml(cabLabel)}</span>
+        </div>
       </div>
       <div class="bank-block-chips">${chipsHtml || `<span class="bank-muted">Bypassed</span>`}</div>
       <div class="bank-row-actions">
@@ -1675,6 +2064,20 @@ function wireEvents() {
       toast(`AMP sync failed: ${e.message}`);
     }
   };
+
+  // Keep EQ SVG curve 1:1 pixel-sharp on window / ultrawide monitor resize
+  const eqWrapEl = document.getElementById("eq-visualizer-wrap");
+  if (eqWrapEl && typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      if (state.selectedBlock === "eq" && !eqWrapEl.classList.contains("hidden")) {
+        const p = activePreset();
+        if (p) {
+          const eqBlk = p.data.blocks.eq;
+          renderEqCurve(getModelDef("eq", eqBlk.model), eqBlk, p.data.eq_freqs);
+        }
+      }
+    }).observe(eqWrapEl);
+  }
 
   // Topbar Rig selectors
   document.getElementById("active-guitar-select").onchange = async (e) => {
