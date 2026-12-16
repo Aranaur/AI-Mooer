@@ -205,3 +205,41 @@ def test_mcp_list_hw_presets(monkeypatch):
     assert out["first_empty_slots"] == [151]
     assert out["slots"][0]["slot"] == 154
     assert out["slots"][0]["amp"] == "JAZZ 120"
+
+
+def test_mcp_chain_validation(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("AI_MOOER_ROOT", str(tmp_path))
+    monkeypatch.setattr(mcp_server, "_studio_request", lambda *a, **kw: None)
+
+    # Valid custom chain (Pitch Shift in MOD at front, NS after CAB before DELAY/REVERB)
+    pitch_chain = ["mod", "fx", "ds", "amp", "cab", "ns", "eq", "delay", "reverb"]
+    ok = json.loads(
+        mcp_server.create_tone_preset(
+            name="DROP PITCH",
+            slot=162,
+            chain=pitch_chain,
+            blocks={"mod": {"model": 20, "enabled": True, "params": [50, 50, 50, 50, 0, 0]}},
+        )
+    )
+    assert "error" not in ok
+    assert ok["preset"]["data"]["chain"] == pitch_chain
+
+    # Duplicate block -> rejected with clear error
+    bad_dup = json.loads(
+        mcp_server.create_tone_preset(
+            name="BAD DUP",
+            slot=163,
+            chain=["fx", "fx", "amp", "cab", "ns", "eq", "mod", "delay", "reverb"],
+            blocks={},
+        )
+    )
+    assert "error" in bad_dup and "duplicates" in bad_dup["error"] and "missing" in bad_dup["error"]
+
+    # Unknown block key in tweak -> rejected cleanly
+    bad_tweak = json.loads(
+        mcp_server.tweak_active_preset(
+            chain=["fx", "ds", "amp", "cab", "ns", "eq", "mod", "delay", "bogus"],
+        )
+    )
+    assert "error" in bad_tweak and "unknown" in bad_tweak["error"]
+

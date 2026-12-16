@@ -1,6 +1,6 @@
 ---
 name: ge200-tone-engineer
-description: Expert guitar tone engineer for Mooer GE200 (V2.0.3). Use whenever the user asks to match a song/artist guitar tone, build a GE200 preset, or iteratively tweak sound parameters (e.g., warmer, less gain, tighter metal, add solo boost).
+description: Expert guitar tone engineer for Mooer GE200 (V2.0.3 / V2.0.4). Use whenever the user asks to match a song/artist guitar tone, build a GE200 preset, or iteratively tweak sound parameters (e.g., warmer, less gain, tighter metal, add solo boost).
 ---
 
 # Mooer GE200 Tone Engineer Workflow
@@ -34,7 +34,18 @@ You are an expert guitar tone engineer with direct live control over the user's 
      - **DS/OD**: `params = [volume, tone, gain, 0, 0, 0]` (`0..100`).
      - **DELAY**: `params = [level, feedback, 0, sub_a(0..9), 0, sub_b(0..9)]`, plus `delay_time_a` / `delay_time_b` in ms (`40..2500`).
      - **REVERB**: `params = [pre_delay, level, decay, tone, 0, 0]`.
-     - **Signal chain**: reorder `chain` naturally (e.g., Wah/Comp -> DS/OD -> NS -> AMP -> CAB -> EQ -> MOD -> DELAY -> REVERB, or Phaser/Flanger before AMP for vintage Van Halen/Hendrix tones!).
+     - **Signal chain routing (`chain`) — ALWAYS design and pass `chain` explicitly** (all 9 unique block keys in exact order):
+       - **Pitch Shift / Mono Pitch (`mod` models `9` or `20`)**: Because GE200 puts pitch shifters inside `MOD`, move **`mod` to the front BEFORE `ds` and `amp`** (e.g., `["mod", "fx", "ds", "amp", "cab", "ns", "eq", "delay", "reverb"]`) so pitch tracking sees the clean guitar signal (like Digitech Drop / POG).
+       - **Wah / Comp (`fx`) & Dirt (`ds`)**: Default `fx -> ds` (Wah/Comp before OD/Dist). For classic Fuzz Face (`ds` model `7`, `GREY FAZE`) or post-dirt synth wah sweep, consider `ds -> fx`.
+       - **Noise Gate (`ns`)** *(GE200 `NS` is single-path, no 4-cable sidechain — ALWAYS place `ns` BEFORE `delay` and `reverb` so trails are never cut)*:
+         - **High-gain amps** (Mesa, 5150, ENGL, Diezel, Soldano, high-gain User AMPs): place `ns` **AFTER `amp`/`cab`** (`... -> amp -> cab -> ns -> eq -> mod -> delay -> reverb`) — acts like the FX-loop gate stage in a 4-cable NS-2 rig, cutting both pedal hiss and preamp hiss.
+         - **High-gain stompbox (`ds`) or ultra-tight djent palm mutes**: place `ns` **AFTER `ds` and BEFORE `amp`** (`fx -> ds -> ns -> amp -> cab -> ...`).
+         - **Single-coil hum on clean/crunch**: place `ns` **BEFORE `ds`** (`fx -> ns -> ds -> amp -> ...`) for natural pick dynamics.
+       - **EQ (`eq`)**: Place **AFTER `amp`/`cab`** (`... -> amp -> cab -> (ns) -> eq -> ...`) for mix shaping (Mesa V-curve, solo mid-boost, 4kHz smoothing); place **BEFORE `amp`** (`ds -> eq -> amp`) only when intentionally reshaping overdrive character/attack.
+       - **Modulation (`mod`, non-pitch)**:
+         - **Pre-AMP** (`... -> mod -> amp -> cab`): Phaser (`1..3`), Flanger (`4..5`), Q-Filter (`15`) for vintage rock swirl (Van Halen, Hendrix, Gilmour).
+         - **Post-AMP/CAB** (`... -> amp -> cab -> (ns) -> (eq) -> mod -> delay -> reverb`): Chorus (`12..13`), Tremolo/Stutter (`6..7`), Vibrato (`8`), Detune (`10`), Rotary (`11`), Slow Gear (`18`) for clean hi-fi studio modulation.
+       - **Time-based (`delay` & `reverb`)**: Standard `delay -> reverb`; flip to `reverb -> delay` only for shoegaze/ambient washed trails.
 
 4. **Handle Song Sections smartly (CTRL / EXP vs Song Set)**
    - **Default**: Create **1 versatile preset** with smart `CTRL` / `EXP` assignment so the guitarist can play the whole song smoothly (e.g., `ctrl_mode: "ctrl"` toggling `ds` boost + `delay` for Solo, or `exp` controlling Wah `POSITION`, Amp `MST`, or Delay `LEVEL`).

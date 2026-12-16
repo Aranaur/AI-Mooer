@@ -24,6 +24,34 @@ from .mo_codec import default_preset_dict
 from .storage import LibraryStore
 
 STUDIO_URL = os.environ.get("AI_MOOER_URL", "http://127.0.0.1:8765").rstrip("/")
+VALID_BLOCK_KEYS: tuple[str, ...] = tuple(b.key for b in BLOCK_DEFS)
+
+
+def _validate_chain(chain: list[str] | None) -> tuple[list[str] | None, str | None]:
+    """Validate that `chain` is an exact permutation of all 9 unique GE200 block keys."""
+    if chain is None:
+        return None, None
+    if not isinstance(chain, list):
+        return None, f"Invalid chain: expected a list of 9 unique block keys {list(VALID_BLOCK_KEYS)}."
+    normalized = [str(k).strip().lower() for k in chain]
+    valid_set = set(VALID_BLOCK_KEYS)
+    unknown = [k for k in normalized if k not in valid_set]
+    missing = [k for k in VALID_BLOCK_KEYS if k not in normalized]
+    dupes = sorted({k for k in normalized if normalized.count(k) > 1})
+    if len(normalized) != len(VALID_BLOCK_KEYS) or unknown or missing or dupes:
+        parts: list[str] = []
+        if unknown:
+            parts.append(f"unknown={unknown}")
+        if missing:
+            parts.append(f"missing={missing}")
+        if dupes:
+            parts.append(f"duplicates={dupes}")
+        detail = ", ".join(parts) if parts else f"got {len(normalized)} items"
+        return (
+            None,
+            f"Invalid chain ({detail}): must contain all 9 unique GE200 blocks exactly once: {list(VALID_BLOCK_KEYS)}.",
+        )
+    return normalized, None
 
 
 def _root_dir() -> Path:
@@ -244,7 +272,8 @@ def create_tone_preset(
                 User IR 1..10 uses cab model IDs 27..36.
         slot: GE200 preset slot number (1..200).
         preset_vol: Patch volume 0..100.
-        chain: Optional 9-item list ordering the signal blocks.
+        chain: Optional 9-item permutation ordering all 9 unique signal blocks ('fx','ds','amp','cab','ns','eq','mod','delay','reverb').
+               Tip: put 'mod' before 'ds'/'amp' for Pitch Shift (9/20) or vintage Phaser/Flanger; place 'ns' after 'amp'/'cab' for high-gain amps (always before 'delay'/'reverb').
         eq_freqs: Optional 3 custom EQ center frequencies in Hz (60..18000).
         delay_time_a: Delay Time A in ms (40..2500).
         delay_time_b: Delay Time B in ms (40..2500).
@@ -260,11 +289,15 @@ def create_tone_preset(
         rig_sources: List of reference gear/sources researched for this tone.
         song_set: Optional shared song set label when creating Clean/Rhythm/Lead sibling presets.
     """
+    validated_chain, chain_err = _validate_chain(chain)
+    if chain_err:
+        return json.dumps({"error": chain_err}, indent=2, ensure_ascii=False)
+
     data = default_preset_dict(name)
     data["name"] = name[:14].upper()
     data["preset_vol"] = max(0, min(100, int(preset_vol)))
-    if chain and len(chain) == 9:
-        data["chain"] = chain
+    if validated_chain is not None:
+        data["chain"] = validated_chain
     for bk, bv in (blocks or {}).items():
         if bk in data["blocks"] and isinstance(bv, dict):
             if "model" in bv:
@@ -365,13 +398,17 @@ def tweak_active_preset(
                 return json.dumps({"error": "No active preset found"})
             target_id = active.id
 
+    validated_chain, chain_err = _validate_chain(chain)
+    if chain_err:
+        return json.dumps({"error": chain_err}, indent=2, ensure_ascii=False)
+
     data_patch: dict[str, Any] = {}
     if name is not None:
         data_patch["name"] = name[:14].upper()
     if preset_vol is not None:
         data_patch["preset_vol"] = max(0, min(100, int(preset_vol)))
-    if chain is not None:
-        data_patch["chain"] = chain
+    if validated_chain is not None:
+        data_patch["chain"] = validated_chain
     if blocks is not None:
         data_patch["blocks"] = blocks
     if eq_freqs is not None:
