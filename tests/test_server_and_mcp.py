@@ -41,7 +41,7 @@ def test_api_lifecycle_and_mo_export(tmp_path: Path):
     assert body["exported_path"] is not None
     assert Path(body["exported_path"]).exists()
 
-    # Update & Undo/Redo
+    # Update & Undo/Redo (including clean single-step drag Undo via _record_undo=False)
     upd = client.patch(
         f"/api/presets/{preset_id}",
         json={"data": {"preset_vol": 77, "blocks": {"amp": {"model": 35, "enabled": True}}}},
@@ -49,11 +49,24 @@ def test_api_lifecycle_and_mo_export(tmp_path: Path):
     assert upd.status_code == 200
     assert upd.json()["preset"]["data"]["preset_vol"] == 77
 
+    # Simulate intermediate drag ticks with _record_undo=False -> must NOT add extra undo snapshots
+    for intermediate_vol in (70, 62, 55):
+        r_tick = client.patch(
+            f"/api/presets/{preset_id}",
+            json={"_record_undo": False, "data": {"preset_vol": intermediate_vol}},
+        )
+        assert r_tick.status_code == 200
+    state_now = client.get("/api/state").json()
+    assert state_now["history"]["undo"] == 1
+
     undone = client.post(f"/api/presets/{preset_id}/undo").json()
     assert undone["data"]["preset_vol"] == 100
 
     redone = client.post(f"/api/presets/{preset_id}/redo").json()
-    assert redone["data"]["preset_vol"] == 77
+    assert redone["data"]["preset_vol"] == 55
+
+    # Reset back to 77 for A/B compare check
+    client.patch(f"/api/presets/{preset_id}", json={"_record_undo": False, "data": {"preset_vol": 77}})
 
     # A/B compare
     assert client.post(f"/api/presets/{preset_id}/ab/A/save").json()["A"] is True
@@ -105,7 +118,7 @@ def test_mcp_tools_local_fallback(tmp_path: Path, monkeypatch):
             song="Enter Sandman",
             blocks={
                 "amp": {"model": 17, "enabled": True, "params": [75, 65, 30, 70, 65, 70]},
-                "cab": {"model": 10, "enabled": True, "params": [1, 20, 25, 3, 0, 0]},
+                "cab": {"model": 10, "enabled": True, "params": [10, 20, 25, 3, 0, 0]},
                 "ns": {"model": 1, "enabled": True, "params": [25, 30, 45, 0, 0, 0]},
             },
             ctrl_mode="ctrl",
@@ -116,6 +129,8 @@ def test_mcp_tools_local_fallback(tmp_path: Path, monkeypatch):
     )
     assert Path(created["exported_path"]).exists()
     assert created["preset"]["readable_blocks"]["amp"]["code"] == "MARKIII DS"
+    # Out-of-range cab mic 10 must be clamped cleanly to 0..9 (max 9 = C4000B)
+    assert created["preset"]["data"]["blocks"]["cab"]["params"][0] == 9
 
     tweaked = json.loads(
         mcp_server.tweak_active_preset(

@@ -65,7 +65,7 @@ def default_preset_dict(name: str = "NEW PRESET") -> dict[str, Any]:
             "fx": {"model": 1, "enabled": False, "params": [50, 50, 50, 50, 0, 0]},
             "ds": {"model": 2, "enabled": False, "params": [50, 50, 50, 0, 0, 0]},
             "amp": {"model": 1, "enabled": True, "params": [40, 55, 50, 55, 50, 65]},
-            "cab": {"model": 1, "enabled": True, "params": [1, 20, 35, 0, 0, 0]},
+            "cab": {"model": 1, "enabled": True, "params": [0, 20, 35, 0, 0, 0]},
             "ns": {"model": 1, "enabled": False, "params": [20, 20, 20, 0, 0, 0]},
             "eq": {"model": 1, "enabled": False, "params": [12, 12, 12, 12, 12, 12]},
             "mod": {"model": 12, "enabled": False, "params": [40, 45, 50, 35, 0, 0]},

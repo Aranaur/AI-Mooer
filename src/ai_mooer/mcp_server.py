@@ -239,7 +239,7 @@ def create_tone_preset(
         blocks: Dict keyed by block ('fx','ds','amp','cab','ns','eq','mod','delay','reverb').
                 Each value: {"model": int, "enabled": bool, "params": [p1,p2,p3,p4,p5,p6]}.
                 Note: EQ graphic bands are stored 0..24 where 12 = 0dB (0 = -12dB, 24 = +12dB).
-                CAB params: [mic(1..10), center(0..100), distance(0..100), tube(0..4), 0, 0].
+                CAB params: [mic(0..9: 0=SM57, 1=U47, 2=U87, 3=NT1, 4=MD421, 5=MD441, 6=MXL2001, 7=MXL2003, 8=C3000, 9=C4000B), center(0..100), distance(0..100), tube(0..4: 0=OFF, 1=EL34, 2=EL84, 3=6L6, 4=6V6), 0, 0].
                 User AMP 1..10 uses amp model IDs 56..65.
                 User IR 1..10 uses cab model IDs 27..36.
         slot: GE200 preset slot number (1..200).
@@ -274,6 +274,9 @@ def create_tone_preset(
             if "params" in bv and isinstance(bv["params"], list):
                 padded = [int(x) for x in bv["params"][:6]]
                 padded += [0] * (6 - len(padded))
+                if bk == "cab":
+                    padded[0] = max(0, min(9, padded[0]))
+                    padded[3] = max(0, min(4, padded[3]))
                 data["blocks"][bk]["params"] = padded
     if eq_freqs and len(eq_freqs) == 3:
         data["eq_freqs"] = [int(x) for x in eq_freqs]

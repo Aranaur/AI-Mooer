@@ -33,9 +33,15 @@ const state = {
 
 let ws = null;
 let patchDebounceTimer = null;
+let pendingPatchNeedsUndo = false;
 let isDraggingKnob = false;
 let pendingServerState = null;
 let hwPulseTimer = null;
+let wheelSessionTimer = null;
+let wheelSessionActive = false;
+let modelPickerOpen = false;
+let modelPickerHighlightIdx = 0;
+let modelPickerFiltered = [];
 
 // ---------------------------------------------------------------------------
 // API Helpers
@@ -180,12 +186,16 @@ function connectWebSocket() {
 // ---------------------------------------------------------------------------
 // Preset Mutations
 // ---------------------------------------------------------------------------
-async function patchActivePreset(patch, immediate = false) {
+async function patchActivePreset(patch, immediate = false, recordUndo = true) {
   const p = activePreset();
   if (!p) return;
+  pendingPatchNeedsUndo = pendingPatchNeedsUndo || recordUndo;
   const run = async () => {
+    const shouldRecord = pendingPatchNeedsUndo;
+    pendingPatchNeedsUndo = false;
     try {
-      await api(`/api/presets/${p.id}`, { method: "PATCH", body: patch });
+      const body = shouldRecord ? patch : { ...patch, _record_undo: false };
+      await api(`/api/presets/${p.id}`, { method: "PATCH", body });
     } catch (e) {
       toast(`Save error: ${e.message}`);
     }
@@ -195,7 +205,7 @@ async function patchActivePreset(patch, immediate = false) {
     await run();
   } else {
     clearTimeout(patchDebounceTimer);
-    patchDebounceTimer = setTimeout(run, 140);
+    patchDebounceTimer = setTimeout(run, 100);
   }
 }
 
@@ -527,6 +537,7 @@ function renderSignalChain() {
     };
 
     tile.onclick = () => {
+      closeModelPicker();
       state.selectedBlock = key;
       renderSignalChain();
       renderBlockEditor();
@@ -572,6 +583,145 @@ function renderSignalChain() {
   }
 }
 
+function getModelDisplayInfo(blockKey, m) {
+  let code = m.code;
+  let proto = m.prototype;
+  let badge = "";
+  if (blockKey === "amp" && m.id >= 56) {
+    const ua = getUserAmp(m.id - 55);
+    badge = `AMP-${ua.slot}`;
+    if (ua.name) {
+      code = ua.name;
+      proto = ua.prototype ? `User AMP: ${ua.prototype}` : `User AMP Slot ${ua.slot} (#${m.id})`;
+    }
+  } else if (blockKey === "cab" && m.id >= 27) {
+    const ir = getUserIR(m.id - 26);
+    badge = `IR-${ir.slot}`;
+    if (ir.name) {
+      code = ir.name;
+      proto = ir.speaker ? `User IR: ${ir.speaker}` : `User IR Slot ${ir.slot} (#${m.id})`;
+    }
+  }
+  return { code, proto, badge };
+}
+
+function closeModelPicker() {
+  modelPickerOpen = false;
+  document.getElementById("model-picker-popover")?.classList.add("hidden");
+  document.getElementById("editor-model-trigger")?.setAttribute("aria-expanded", "false");
+}
+
+function selectModelFromPicker(modelId) {
+  const p = activePreset();
+  if (!p) return;
+  const key = state.selectedBlock;
+  const blk = p.data.blocks[key];
+  if (!blk) return;
+  closeModelPicker();
+  if (blk.model === Number(modelId)) return;
+  blk.model = Number(modelId);
+  renderSignalChain();
+  renderBlockEditor();
+  patchActivePreset({ data: { blocks: { [key]: { model: blk.model } } } }, true, true);
+}
+
+function renderModelPickerList(query = "") {
+  const p = activePreset();
+  if (!p || !state.catalog) return;
+  const key = state.selectedBlock;
+  const blk = p.data.blocks[key];
+  const models = state.catalog.models[key] || [];
+  const q = query.trim().toLowerCase();
+
+  modelPickerFiltered = models.filter((m) => {
+    if (!q) return true;
+    const info = getModelDisplayInfo(key, m);
+    const hay = [
+      String(m.id),
+      m.code,
+      m.prototype,
+      m.character,
+      info.code,
+      info.proto,
+      info.badge,
+      ...(m.tags || []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return q.split(/\s+/).every((tok) => hay.includes(tok));
+  });
+
+  if (modelPickerHighlightIdx >= modelPickerFiltered.length) {
+    modelPickerHighlightIdx = Math.max(0, modelPickerFiltered.length - 1);
+  }
+
+  const list = document.getElementById("model-picker-list");
+  if (!list) return;
+  if (modelPickerFiltered.length === 0) {
+    list.innerHTML = `<div class="model-picker-empty">No matching models for "${escapeHtml(query)}"</div>`;
+    return;
+  }
+
+  list.innerHTML = modelPickerFiltered
+    .map((m, idx) => {
+      const info = getModelDisplayInfo(key, m);
+      const isSelected = m.id === blk.model;
+      const isHighlighted = idx === modelPickerHighlightIdx;
+      const isUser = (key === "amp" && m.id >= 56) || (key === "cab" && m.id >= 27);
+      const tagHtml = (m.tags || [])
+        .slice(0, 3)
+        .map((t) => `<span class="mp-tag">${escapeHtml(t)}</span>`)
+        .join("");
+      return `
+        <button type="button" class="model-picker-item ${isSelected ? "is-selected" : ""} ${isHighlighted ? "is-highlighted" : ""} ${isUser ? "is-user" : ""}" data-model-id="${m.id}" data-idx="${idx}" role="option" aria-selected="${isSelected}">
+          <span class="mp-id">#${String(m.id).padStart(2, "0")}</span>
+          <div class="mp-main">
+            <div class="mp-top">
+              <span class="mp-code">${escapeHtml(info.code)}</span>
+              ${info.badge ? `<span class="mp-badge">${escapeHtml(info.badge)}</span>` : ""}
+              <span class="mp-tags">${tagHtml}</span>
+            </div>
+            <div class="mp-proto">${escapeHtml(info.proto)}</div>
+          </div>
+        </button>`;
+    })
+    .join("");
+
+  list.querySelectorAll(".model-picker-item").forEach((btn) => {
+    btn.onmouseenter = () => {
+      modelPickerHighlightIdx = Number(btn.dataset.idx);
+      list.querySelectorAll(".model-picker-item").forEach((el, i) => {
+        el.classList.toggle("is-highlighted", i === modelPickerHighlightIdx);
+      });
+    };
+    btn.onclick = () => selectModelFromPicker(Number(btn.dataset.modelId));
+  });
+
+  const activeEl = list.querySelector(".model-picker-item.is-highlighted") || list.querySelector(".model-picker-item.is-selected");
+  activeEl?.scrollIntoView({ block: "nearest" });
+}
+
+function openModelPicker() {
+  const p = activePreset();
+  if (!p || !state.catalog) return;
+  const key = state.selectedBlock;
+  const blk = p.data.blocks[key];
+  const models = state.catalog.models[key] || [];
+  modelPickerOpen = true;
+  const pop = document.getElementById("model-picker-popover");
+  const search = document.getElementById("model-picker-search");
+  const trig = document.getElementById("editor-model-trigger");
+  if (!pop || !search) return;
+
+  search.value = "";
+  search.placeholder = `Search ${getBlockDef(key)?.label || key.toUpperCase()} (${models.length} models)…`;
+  modelPickerHighlightIdx = Math.max(0, models.findIndex((m) => m.id === blk.model));
+  pop.classList.remove("hidden");
+  trig?.setAttribute("aria-expanded", "true");
+  renderModelPickerList("");
+  search.focus();
+}
+
 function renderBlockEditor() {
   const p = activePreset();
   if (!p || !state.catalog) return;
@@ -579,7 +729,6 @@ function renderBlockEditor() {
   const key = state.selectedBlock;
   const def = getBlockDef(key);
   const blk = p.data.blocks[key];
-  const models = state.catalog.models[key] || [];
   const model = getModelDef(key, blk.model);
 
   const pill = document.getElementById("editor-block-pill");
@@ -596,27 +745,15 @@ function renderBlockEditor() {
     patchActivePreset({ data: { blocks: { [key]: { enabled: blk.enabled } } } }, true);
   };
 
-  // Dual-named model selector: GE200 Code — Real Prototype (or User AMP / User IR Name)
-  const sel = document.getElementById("editor-model-select");
-  sel.innerHTML = models
-    .map((m) => {
-      let proto = m.prototype;
-      if (key === "amp" && m.id >= 56) {
-        const ua = getUserAmp(m.id - 55);
-        if (ua.name) proto = ua.prototype ? `User AMP: ${ua.name} (${ua.prototype})` : `User AMP: ${ua.name}`;
-      } else if (key === "cab" && m.id >= 27) {
-        const ir = getUserIR(m.id - 26);
-        if (ir.name) proto = `User IR: ${ir.name}`;
-      }
-      return `<option value="${m.id}" ${m.id === blk.model ? "selected" : ""}>${escapeHtml(m.code)} — ${escapeHtml(proto)}</option>`;
-    })
-    .join("");
-  sel.onchange = () => {
-    blk.model = Number(sel.value);
-    renderSignalChain();
-    renderBlockEditor();
-    patchActivePreset({ data: { blocks: { [key]: { model: blk.model } } } }, true);
-  };
+  // Searchable dual-named model trigger button
+  const triggerText = document.getElementById("editor-model-trigger-text");
+  if (triggerText && model) {
+    const info = getModelDisplayInfo(key, model);
+    triggerText.textContent = `#${String(model.id).padStart(2, "0")} ${info.code} — ${info.proto}`;
+  }
+  if (modelPickerOpen) {
+    renderModelPickerList(document.getElementById("model-picker-search")?.value || "");
+  }
 
   // Prototype & character bar
   let protoText = model?.prototype || "";
@@ -739,24 +876,24 @@ function readParamValue(preset, blockKey, param) {
   return preset.data.blocks[blockKey].params[param.byte_index] ?? param.default;
 }
 
-function writeParamValue(preset, blockKey, param, value, immediate = false) {
+function writeParamValue(preset, blockKey, param, value, immediate = false, recordUndo = true) {
   const clamped = Math.max(param.min_val, Math.min(param.max_val, Math.round(value)));
   if (param.byte_index === 10 || param.byte_index === 11 || param.byte_index === 12) {
     preset.data.eq_freqs[param.byte_index - 10] = clamped;
     if (blockKey === "eq") {
       renderEqCurve(getModelDef("eq", preset.data.blocks.eq.model), preset.data.blocks.eq, preset.data.eq_freqs);
     }
-    patchActivePreset({ data: { eq_freqs: [...preset.data.eq_freqs] } }, immediate);
+    patchActivePreset({ data: { eq_freqs: [...preset.data.eq_freqs] } }, immediate, recordUndo);
     return;
   }
   if (param.byte_index === 13) {
     preset.data.delay_time_a = clamped;
-    patchActivePreset({ data: { delay_time_a: clamped } }, immediate);
+    patchActivePreset({ data: { delay_time_a: clamped } }, immediate, recordUndo);
     return;
   }
   if (param.byte_index === 14) {
     preset.data.delay_time_b = clamped;
-    patchActivePreset({ data: { delay_time_b: clamped } }, immediate);
+    patchActivePreset({ data: { delay_time_b: clamped } }, immediate, recordUndo);
     return;
   }
 
@@ -766,7 +903,8 @@ function writeParamValue(preset, blockKey, param, value, immediate = false) {
   }
   patchActivePreset(
     { data: { blocks: { [blockKey]: { params: [...preset.data.blocks[blockKey].params] } } } },
-    immediate
+    immediate,
+    recordUndo
   );
 }
 
@@ -820,13 +958,17 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
 
   renderSvg();
 
-  // Drag vertical interaction
+  // Drag vertical interaction (1 clean Undo snapshot per entire drag gesture)
   let dragging = false;
+  let dragUndoPending = false;
+  let dragChanged = false;
   let startY = 0;
   let startVal = val;
 
   svgWrap.addEventListener("pointerdown", (e) => {
     dragging = true;
+    dragUndoPending = true;
+    dragChanged = false;
     isDraggingKnob = true;
     startY = e.clientY;
     startVal = val;
@@ -841,8 +983,11 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
     const next = Math.max(param.min_val, Math.min(param.max_val, Math.round(startVal + dy * sensitivity)));
     if (next !== val) {
       val = next;
+      dragChanged = true;
       renderSvg();
-      writeParamValue(preset, blockKey, param, val, false);
+      const shouldRecord = dragUndoPending;
+      dragUndoPending = false;
+      writeParamValue(preset, blockKey, param, val, false, shouldRecord);
     }
   });
 
@@ -850,7 +995,11 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
     if (!dragging) return;
     dragging = false;
     isDraggingKnob = false;
-    writeParamValue(preset, blockKey, param, val, true);
+    if (dragChanged) {
+      const shouldRecord = dragUndoPending;
+      dragUndoPending = false;
+      writeParamValue(preset, blockKey, param, val, true, shouldRecord);
+    }
     if (pendingServerState && pendingServerState.reason !== "preset_updated") {
       const queued = pendingServerState;
       pendingServerState = null;
@@ -870,14 +1019,21 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
     if (next !== val) {
       val = next;
       renderSvg();
-      writeParamValue(preset, blockKey, param, val, false);
+      const shouldRecord = !wheelSessionActive;
+      wheelSessionActive = true;
+      clearTimeout(wheelSessionTimer);
+      wheelSessionTimer = setTimeout(() => {
+        wheelSessionActive = false;
+      }, 600);
+      writeParamValue(preset, blockKey, param, val, false, shouldRecord);
     }
   });
 
   svgWrap.addEventListener("dblclick", () => {
+    if (val === param.default) return;
     val = param.default;
     renderSvg();
-    writeParamValue(preset, blockKey, param, val, true);
+    writeParamValue(preset, blockKey, param, val, true, true);
   });
 
   card.append(label, svgWrap, valEl);
@@ -1530,6 +1686,11 @@ function wireEvents() {
     toast("Active output profile updated for AI");
   };
 
+  // Platform-aware Undo/Redo tooltips (Ctrl+Z / Ctrl+Y on Windows/Linux, Cmd+Z / Cmd+Shift+Z on macOS)
+  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
+  document.getElementById("btn-undo").title = isMac ? "Undo (Cmd+Z)" : "Undo (Ctrl+Z)";
+  document.getElementById("btn-redo").title = isMac ? "Redo (Cmd+Shift+Z)" : "Redo (Ctrl+Y / Ctrl+Shift+Z)";
+
   // Undo / Redo
   document.getElementById("btn-undo").onclick = async () => {
     const p = activePreset();
@@ -1540,19 +1701,62 @@ function wireEvents() {
     if (p) await api(`/api/presets/${p.id}/redo`, { method: "POST" });
   };
 
-  // Keyboard Undo/Redo & Escape to close modals
+  // Searchable Model Picker events
+  document.getElementById("editor-model-trigger").onclick = () => {
+    if (modelPickerOpen) closeModelPicker();
+    else openModelPicker();
+  };
+  document.getElementById("model-picker-search").oninput = (e) => {
+    modelPickerHighlightIdx = 0;
+    renderModelPickerList(e.target.value);
+  };
+  document.getElementById("model-picker-search").onkeydown = (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (modelPickerFiltered.length > 0) {
+        modelPickerHighlightIdx = (modelPickerHighlightIdx + 1) % modelPickerFiltered.length;
+        renderModelPickerList(e.target.value);
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (modelPickerFiltered.length > 0) {
+        modelPickerHighlightIdx = (modelPickerHighlightIdx - 1 + modelPickerFiltered.length) % modelPickerFiltered.length;
+        renderModelPickerList(e.target.value);
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const chosen = modelPickerFiltered[modelPickerHighlightIdx];
+      if (chosen) selectModelFromPicker(chosen.id);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeModelPicker();
+      document.getElementById("editor-model-trigger")?.focus();
+    }
+  };
+  document.addEventListener("pointerdown", (e) => {
+    if (modelPickerOpen && !document.getElementById("model-picker-wrap")?.contains(e.target)) {
+      closeModelPicker();
+    }
+  });
+
+  // Keyboard Undo/Redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) & Escape to close modals/popovers
   window.addEventListener("keydown", async (e) => {
     if (e.key === "Escape") {
+      if (modelPickerOpen) {
+        closeModelPicker();
+        return;
+      }
       document.getElementById("rig-modal")?.classList.add("hidden");
       document.getElementById("bank-modal")?.classList.add("hidden");
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+    const keyLower = e.key.toLowerCase();
+    if ((e.metaKey || e.ctrlKey) && (keyLower === "z" || keyLower === "y")) {
       if (["INPUT", "TEXTAREA"].includes(document.activeElement?.tagName)) return;
       e.preventDefault();
       const p = activePreset();
       if (!p) return;
-      if (e.shiftKey) await api(`/api/presets/${p.id}/redo`, { method: "POST" });
+      if (keyLower === "y" || e.shiftKey) await api(`/api/presets/${p.id}/redo`, { method: "POST" });
       else await api(`/api/presets/${p.id}/undo`, { method: "POST" });
     }
   });
@@ -1650,10 +1854,23 @@ function wireEvents() {
     const name = e.target.value.trim().toUpperCase().slice(0, 14) || "UNTITLED";
     patchActivePreset({ data: { name } }, true);
   };
-  document.getElementById("preset-vol-slider").oninput = (e) => {
+  let volUndoPending = true;
+  const volSlider = document.getElementById("preset-vol-slider");
+  volSlider.addEventListener("pointerdown", () => {
+    volUndoPending = true;
+  });
+  volSlider.oninput = (e) => {
     const v = Number(e.target.value);
     document.getElementById("preset-vol-val").textContent = v;
-    patchActivePreset({ data: { preset_vol: v } }, false);
+    const shouldRecord = volUndoPending;
+    volUndoPending = false;
+    patchActivePreset({ data: { preset_vol: v } }, false, shouldRecord);
+  };
+  volSlider.onchange = (e) => {
+    const v = Number(e.target.value);
+    const shouldRecord = volUndoPending;
+    volUndoPending = true;
+    patchActivePreset({ data: { preset_vol: v } }, true, shouldRecord);
   };
   document.getElementById("preset-bpm").onchange = (e) => {
     const bpm = Math.max(40, Math.min(260, Number(e.target.value) || 120));

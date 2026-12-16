@@ -44,8 +44,8 @@
 
       <div class="topbar-actions">
         <div class="btn-group">
-          <button id="btn-undo" class="btn btn-icon" title="Undo (Cmd+Z)" disabled>↶ <span id="undo-count">0</span></button>
-          <button id="btn-redo" class="btn btn-icon" title="Redo (Cmd+Shift+Z)" disabled>↷ <span id="redo-count">0</span></button>
+          <button id="btn-undo" class="btn btn-icon" title="Undo (Ctrl+Z)" disabled>↶ <span id="undo-count">0</span></button>
+          <button id="btn-redo" class="btn btn-icon" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" disabled>↷ <span id="redo-count">0</span></button>
         </div>
         <div class="ab-group" title="A/B Tone Comparison">
           <button id="btn-ab-save-a" class="btn btn-ab" title="Store current tone to A">Save A</button>
@@ -197,8 +197,15 @@
                 <span class="power-track"><span class="power-thumb"></span></span>
                 <span id="editor-block-state-text" class="power-label">ON</span>
               </label>
-              <div class="model-picker-wrap">
-                <select id="editor-model-select" class="model-select"></select>
+              <div class="model-picker-wrap" id="model-picker-wrap">
+                <button id="editor-model-trigger" type="button" class="model-picker-trigger" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="editor-model-trigger-text" class="model-picker-trigger-text">Select Model</span>
+                  <span class="model-picker-caret">▾</span>
+                </button>
+                <div id="model-picker-popover" class="model-picker-popover hidden">
+                  <input id="model-picker-search" class="model-picker-search" type="search" placeholder="Search model, brand, tag…" autocomplete="off" />
+                  <div id="model-picker-list" class="model-picker-list" role="listbox"></div>
+                </div>
               </div>
             </div>
             <div id="editor-extra-actions" class="editor-extra-actions"></div>
