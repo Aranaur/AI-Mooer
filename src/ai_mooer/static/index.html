@@ -14,7 +14,7 @@
         <div class="brand-logo">
           <span class="brand-mark">GE</span>
           <div class="brand-text">
-            <h1>AI-MOOER <span class="badge-fw">GE200 V2.0.3</span></h1>
+            <h1>AI-MOOER <span id="fw-badge" class="badge-fw">GE200 V2.0.3</span></h1>
             <p class="subtitle">AI Tone Studio &amp; Signal Workbench</p>
           </div>
         </div>
@@ -102,6 +102,13 @@
               <span class="gc-label">LIVE EDITS</span>
               <label class="switch-mini">
                 <input id="toggle-usb-live-sync" type="checkbox" checked />
+                <span class="slider-mini"></span>
+              </label>
+            </label>
+            <label class="global-control" title="Mirror physical GE200 knob turns, block toggles & VALUE wheel slot switches live into Studio UI">
+              <span class="gc-label">FOLLOW GE200</span>
+              <label class="switch-mini">
+                <input id="toggle-usb-follow" type="checkbox" checked />
                 <span class="slider-mini"></span>
               </label>
             </label>

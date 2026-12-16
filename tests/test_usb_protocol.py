@@ -358,3 +358,144 @@ def test_stalled_path_marks_needs_replug_after_two_timeouts(tmp_path: Path, monk
     assert d2["needs_replug"] is True
     assert d2["reconnecting"] is False
 
+
+def test_bidirectional_hw_live_edit_and_tx_echo_guard(tmp_path: Path):
+    import time
+
+    events: list[tuple[str, dict]] = []
+    adapter = UsbHidDeviceAdapter(
+        fallback=FileDeviceAdapter(tmp_path / "exports"),
+        on_hardware_event=lambda name, data: events.append((name, data)),
+    )
+    adapter._connected = True
+    adapter._dev = object()
+
+    p154 = default_preset_dict("FLOODS OUTRO")
+    p154["blocks"]["amp"] = {"model": 32, "enabled": True, "params": [36, 56, 48, 68, 62, 98]}
+    p154["blocks"]["cab"] = {"model": 16, "enabled": True, "params": [2, 25, 32, 0, 0, 0]}
+    p032 = default_preset_dict("JCM808 RYHTHM")
+    p032["blocks"]["amp"] = {"model": 7, "enabled": True, "params": [70, 50, 60, 65, 55, 75]}
+
+    b154 = encode_mo(p154)[MO_PAYLOAD_OFFSET : MO_PAYLOAD_OFFSET + 512]
+    b032 = encode_mo(p032)[MO_PAYLOAD_OFFSET : MO_PAYLOAD_OFFSET + 512]
+    adapter._handle_rx_frame(Ge200Frame(CMD_PRESET_SYNC, bytes([153]) + b154, bytes([CMD_PRESET_SYNC, 153]) + b154))
+    adapter._handle_rx_frame(Ge200Frame(CMD_PRESET_SYNC, bytes([31]) + b032, bytes([CMD_PRESET_SYNC, 31]) + b032))
+
+    # First 0xA6 during initial connect -> user_action must be False
+    adapter._handle_rx_frame(Ge200Frame(CMD_ACTIVE_SLOT, bytes([153]), bytes([CMD_ACTIVE_SLOT, 153])))
+    slot_evts = [e for e in events if e[0] == "hw_slot_changed"]
+    assert slot_evts[-1][1]["slot"] == 154
+    assert slot_evts[-1][1]["user_action"] is False
+
+    # Physical AMP knob turn (Gain 36 -> 75) -> must emit hw_live_edit with block="amp"
+    edited = default_preset_dict("FLOODS OUTRO")
+    edited["blocks"]["amp"] = {"model": 32, "enabled": True, "params": [75, 56, 48, 68, 62, 98]}
+    amp_payload = cmd_set_block_live(edited, "amp")[5:-2]
+    adapter._handle_rx_frame(Ge200Frame(CMD_BLOCK_AMP, amp_payload, bytes([CMD_BLOCK_AMP]) + amp_payload))
+    live_evts = [e for e in events if e[0] == "hw_live_edit"]
+    assert len(live_evts) == 1
+    assert live_evts[0][1]["slot"] == 154
+    assert live_evts[0][1]["block"] == "amp"
+    assert live_evts[0][1]["preset"]["blocks"]["amp"]["params"][0] == 75
+
+    # Simulate recent Studio TX -> firmware auto-linked CAB echo within 300ms MUST be ignored
+    adapter._last_tx_mono = time.monotonic()
+    cab_echo = default_preset_dict("FLOODS OUTRO")
+    cab_echo["blocks"]["cab"] = {"model": 1, "enabled": True, "params": [4, 8, 70, 4, 0, 0]}
+    cab_payload = cmd_set_block_live(cab_echo, "cab")[5:-2]
+    adapter._handle_rx_frame(Ge200Frame(0x94, cab_payload, bytes([0x94]) + cab_payload))
+    assert len([e for e in events if e[0] == "hw_live_edit"]) == 1
+    assert adapter.hw_active_preset["blocks"]["cab"]["model"] == 16
+
+    # Physical VALUE wheel turn to P032 -> user_action must be True and clears pushed_preset_id
+    adapter.pushed_preset_id = "custom-ai-1"
+    adapter._handle_rx_frame(Ge200Frame(CMD_ACTIVE_SLOT, bytes([31]), bytes([CMD_ACTIVE_SLOT, 31])))
+    slot_evts = [e for e in events if e[0] == "hw_slot_changed"]
+    assert slot_evts[-1][1]["slot"] == 32
+    assert slot_evts[-1][1]["user_action"] is True
+    assert adapter.pushed_preset_id is None
+
+
+def test_live_hardware_mirror_no_library_spam_and_pushed_priority(tmp_path: Path):
+    from ai_mooer.storage import LIVE_MIRROR_ID, LibraryStore
+
+    store = LibraryStore(tmp_path)
+    initial_count = len(store.presets)
+
+    # Spinning across 3 unpulled factory slots only uses the single LIVE_MIRROR_ID record
+    for slot, name in ((32, "JCM808"), (33, "ANIMAL"), (34, "BOUTIWAH")):
+        rec, mode = store.sync_live_hardware_preset(slot, default_preset_dict(name), persist=False)
+        assert rec.id == LIVE_MIRROR_ID
+        assert rec.slot == slot
+        assert mode in ("mirror", "active")
+    assert len(store.presets) == initial_count + 1
+    assert store.settings.active_preset_id == LIVE_MIRROR_ID
+
+    # Explicit Pull promotes P034 to a permanent `from-ge200` preset and cleans up LIVE_MIRROR_ID
+    pulled, updated = store.upsert_pulled_preset(34, default_preset_dict("BOUTIWAH"))
+    assert updated is False
+    assert pulled.id != LIVE_MIRROR_ID
+    assert LIVE_MIRROR_ID not in store.presets
+
+    # Subsequent live edit on P034 updates the saved permanent preset in-place
+    d34 = default_preset_dict("BOUTIWAH")
+    d34["blocks"]["amp"]["params"][0] = 81
+    rec2, mode2 = store.sync_live_hardware_preset(34, d34, persist=False)
+    assert rec2.id == pulled.id
+    assert mode2 == "active"
+    assert rec2.data.blocks["amp"].params[0] == 81
+
+    # When Studio/AI pushed a custom preset into GE200 RAM, physical knob edits update THAT preset
+    ai_rec = store.create_preset(name="MASTER PUPPETS", slot=160, artist="Metallica", tags=["metal"])
+    ai_edited = ai_rec.data.model_dump()
+    ai_edited["blocks"]["amp"]["params"][2] = 44
+    rec3, mode3 = store.sync_live_hardware_preset(
+        34, ai_edited, persist=False, preferred_preset_id=ai_rec.id
+    )
+    assert rec3.id == ai_rec.id
+    assert mode3 == "pushed"
+    assert rec3.data.blocks["amp"].params[2] == 44
+
+
+def test_server_follow_hardware_toggle_and_ws_live_edit(tmp_path: Path):
+    app = create_app(root_dir=tmp_path)
+    adapter = app.state.adapter
+
+    with TestClient(app) as client:
+        assert client.get("/api/usb/status").json()["follow_hardware"] is True
+        assert client.get("/api/rig-context").json()["usb_follow_hardware"] is True
+
+        res = client.post("/api/usb/live-sync", json={"follow_hardware": False})
+        assert res.status_code == 200
+        assert res.json()["follow_hardware"] is False
+
+        res2 = client.post("/api/usb/live-sync", json={"follow_hardware": True})
+        assert res2.status_code == 200
+        assert res2.json()["follow_hardware"] is True
+
+        # Seed connected hardware state and connect WebSocket to verify live HW -> UI broadcast
+        adapter._connected = True
+        adapter._dev = object()
+        base = default_preset_dict("LIVE AMP")
+        base["blocks"]["amp"] = {"model": 7, "enabled": True, "params": [50, 50, 50, 50, 50, 70]}
+        adapter.hw_active_slot = 154
+        adapter.hw_active_preset = base
+
+        with client.websocket_connect("/ws") as ws:
+            init_msg = ws.receive_json()
+            assert init_msg["event"] == "state"
+
+            tweaked = default_preset_dict("LIVE AMP")
+            tweaked["blocks"]["amp"] = {"model": 7, "enabled": True, "params": [84, 50, 50, 50, 50, 70]}
+            amp_payload = cmd_set_block_live(tweaked, "amp")[5:-2]
+            adapter._handle_rx_frame(Ge200Frame(CMD_BLOCK_AMP, amp_payload, bytes([CMD_BLOCK_AMP]) + amp_payload))
+
+            msg = ws.receive_json()
+            assert msg["event"] == "state"
+            assert msg["payload"]["reason"] == "hw_live_edit"
+            assert msg["payload"]["meta"]["block"] == "amp"
+            active_id = msg["payload"]["active_preset_id"]
+            active = next(p for p in msg["payload"]["presets"] if p["id"] == active_id)
+            assert active["data"]["blocks"]["amp"]["params"][0] == 84
+
+

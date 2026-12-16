@@ -21,6 +21,8 @@ from .models import (
     UserIRSlot,
 )
 
+LIVE_MIRROR_ID = "hw-live-mirror"
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -189,6 +191,11 @@ class LibraryStore:
             if self.db_path.exists():
                 self._load_from_disk()
 
+    def flush_to_disk(self) -> None:
+        """Persist current in-memory library state to disk (used after debounced live edits)."""
+        with self._lock:
+            self._save_to_disk()
+
     # ------------------------------------------------------------------
     # Presets CRUD & History
     # ------------------------------------------------------------------
@@ -208,7 +215,7 @@ class LibraryStore:
                     if not all(tok in hay for tok in q.split()):
                         continue
                 out.append(p)
-            out.sort(key=lambda r: (r.slot, r.updated_at))
+            out.sort(key=lambda r: (0 if r.id == LIVE_MIRROR_ID else 1, r.slot, r.updated_at))
             return out
 
     def get_preset(self, preset_id: str) -> PresetRecord | None:
@@ -353,10 +360,10 @@ class LibraryStore:
         with self._lock:
             slot_clamped = max(1, min(200, int(slot)))
             hw_name = str(hw_data.get("name", "GE200 LIVE")).strip() or "GE200 LIVE"
-            # Reuse existing hardware-pulled entry for the exact same slot so Pull never spams duplicates
+            # Reuse existing permanent hardware-pulled entry for the exact same slot so Pull never spams duplicates
             existing_match: PresetRecord | None = None
             for rec in self.presets.values():
-                if "from-ge200" in rec.tags and rec.slot == slot_clamped:
+                if rec.id != LIVE_MIRROR_ID and "from-ge200" in rec.tags and rec.slot == slot_clamped:
                     existing_match = rec
                     break
 
@@ -370,6 +377,9 @@ class LibraryStore:
                     },
                     record_undo=True,
                 )
+                mirror = self.presets.get(LIVE_MIRROR_ID)
+                if mirror and mirror.slot == slot_clamped:
+                    self.presets.pop(LIVE_MIRROR_ID, None)
                 self.settings.active_preset_id = updated.id
                 self._save_to_disk()
                 return updated, True
@@ -382,7 +392,102 @@ class LibraryStore:
                 ai_notes=f"Pulled live from Mooer GE200 over USB HID (Slot P{slot_clamped:03d}: {hw_name}).",
                 activate=True,
             )
+            mirror = self.presets.get(LIVE_MIRROR_ID)
+            if mirror and mirror.slot == slot_clamped:
+                self.presets.pop(LIVE_MIRROR_ID, None)
+                self._save_to_disk()
             return created, False
+
+    def sync_live_hardware_preset(
+        self,
+        slot: int,
+        hw_data: dict[str, Any],
+        persist: bool = True,
+        preferred_preset_id: str | None = None,
+    ) -> tuple[PresetRecord, str]:
+        """Mirror a physical GE200 slot or live knob edit into Studio without spamming library duplicates.
+
+        Returns `(preset_record, target_mode)` where `target_mode` is one of:
+        - `"pushed"`: updated the Studio/AI preset currently auditioned in GE200 RAM
+        - `"active"`: updated the currently active matching preset in-place
+        - `"library"`: activated and updated an existing saved `from-ge200` preset for this slot
+        - `"mirror"`: updated/created the single reusable `hw-live-mirror` entry
+        """
+        with self._lock:
+            slot_clamped = max(1, min(200, int(slot)))
+            hw_name = str(hw_data.get("name", "GE200 LIVE")).strip() or "GE200 LIVE"
+            base_data = default_preset_dict(hw_name)
+            base_data.update(copy.deepcopy(hw_data))
+            preset_data = PresetData.model_validate(base_data)
+            now = _now_iso()
+
+            # 0. If Studio/AI pushed a specific preset into live GE200 RAM, apply physical knob edits to it
+            if preferred_preset_id and preferred_preset_id in self.presets:
+                pushed = self.presets[preferred_preset_id]
+                pushed.data = preset_data
+                pushed.updated_at = now
+                self.settings.active_preset_id = pushed.id
+                if persist:
+                    self._save_to_disk()
+                return pushed, "pushed"
+
+            # 1. If the currently active preset already tracks this hardware slot, update it in-place
+            active = self.get_active_preset()
+            if (
+                active is not None
+                and active.slot == slot_clamped
+                and (active.id == LIVE_MIRROR_ID or "from-ge200" in active.tags or "ge200-live" in active.tags)
+            ):
+                active.data = preset_data
+                active.updated_at = now
+                if active.id == LIVE_MIRROR_ID:
+                    active.ai_notes = (
+                        f"Live mirror of GE200 hardware slot P{slot_clamped:03d} ({hw_name}). "
+                        "Click 'Pull from GE200' to save permanently into your library."
+                    )
+                if persist:
+                    self._save_to_disk()
+                return active, "active"
+
+            # 2. If a saved `from-ge200` library preset already exists for this slot, switch to & update it
+            for rec in self.presets.values():
+                if rec.id != LIVE_MIRROR_ID and "from-ge200" in rec.tags and rec.slot == slot_clamped:
+                    rec.data = preset_data
+                    rec.updated_at = now
+                    self.settings.active_preset_id = rec.id
+                    if persist:
+                        self._save_to_disk()
+                    return rec, "library"
+
+            # 3. Otherwise reuse a single live-mirror record so spinning the GE200 wheel never spams library.json
+            existing_mirror = self.presets.get(LIVE_MIRROR_ID)
+            mirror_notes = (
+                f"Live mirror of GE200 hardware slot P{slot_clamped:03d} ({hw_name}). "
+                "Click 'Pull from GE200' to save permanently into your library."
+            )
+            if existing_mirror is not None:
+                existing_mirror.slot = slot_clamped
+                existing_mirror.data = preset_data
+                existing_mirror.ai_notes = mirror_notes
+                existing_mirror.updated_at = now
+                rec = existing_mirror
+            else:
+                rec = PresetRecord(
+                    id=LIVE_MIRROR_ID,
+                    slot=slot_clamped,
+                    section="Live",
+                    tags=["ge200-live"],
+                    ai_notes=mirror_notes,
+                    created_at=now,
+                    updated_at=now,
+                    data=preset_data,
+                )
+                self.presets[LIVE_MIRROR_ID] = rec
+
+            self.settings.active_preset_id = LIVE_MIRROR_ID
+            if persist:
+                self._save_to_disk()
+            return rec, "mirror"
 
     def duplicate_preset(self, preset_id: str, new_name: str | None = None, new_slot: int | None = None) -> PresetRecord:
         with self._lock:

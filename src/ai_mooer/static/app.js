@@ -23,6 +23,9 @@ const state = {
 
 let ws = null;
 let patchDebounceTimer = null;
+let isDraggingKnob = false;
+let pendingServerState = null;
+let hwPulseTimer = null;
 
 // ---------------------------------------------------------------------------
 // API Helpers
@@ -67,7 +70,19 @@ function getUserIR(slot) {
   return state.userIRs.find((u) => u.slot === slot) || { slot, name: "", speaker: "", mic: "", description: "" };
 }
 
+function pulseHwBadge() {
+  const badge = document.getElementById("usb-live-badge");
+  if (!badge) return;
+  badge.classList.add("hw-pulse");
+  clearTimeout(hwPulseTimer);
+  hwPulseTimer = setTimeout(() => badge.classList.remove("hw-pulse"), 450);
+}
+
 function applyServerState(payload) {
+  if (isDraggingKnob) {
+    pendingServerState = payload;
+    return;
+  }
   state.presets = payload.presets || [];
   state.activePresetId = payload.active_preset_id || (state.presets[0]?.id ?? null);
   state.guitarProfiles = payload.guitar_profiles || [];
@@ -79,7 +94,20 @@ function applyServerState(payload) {
   state.device = payload.device || null;
   state.usb = payload.usb || null;
 
-  if (payload.reason && payload.reason.includes("mcp")) {
+  if (payload.reason === "hw_live_edit") {
+    if (payload.meta?.block && getBlockDef(payload.meta.block)) {
+      state.selectedBlock = payload.meta.block;
+    }
+    renderAll();
+    pulseHwBadge();
+    return;
+  }
+
+  if (payload.reason === "hw_slot_followed" && payload.meta?.slot) {
+    const slotStr = `P${String(payload.meta.slot).padStart(3, "0")}`;
+    const name = payload.meta.name ? `: ${payload.meta.name}` : "";
+    toast(`Following GE200 ${slotStr}${name}`);
+  } else if (payload.reason && payload.reason.includes("mcp")) {
     toast("Live update synced from Antigravity AI");
   } else if (payload.reason === "usb_reconnected") {
     toast("Auto-reconnected to Mooer GE200!");
@@ -194,6 +222,10 @@ function renderTopbar() {
   const usbText = document.getElementById("usb-btn-text");
   const usbBar = document.getElementById("usb-live-bar");
   const syncIrBtn = document.getElementById("btn-sync-hw-irs");
+  const fwBadge = document.getElementById("fw-badge");
+  if (fwBadge && state.usb?.firmware) {
+    fwBadge.textContent = `GE200 ${state.usb.firmware}`;
+  }
 
   if (state.usb?.connected) {
     usbBtn.className = "status-pill status-usb-btn usb-connected";
@@ -213,6 +245,8 @@ function renderTopbar() {
     }
 
     document.getElementById("toggle-usb-live-sync").checked = !!state.usb.live_sync;
+    const followEl = document.getElementById("toggle-usb-follow");
+    if (followEl) followEl.checked = state.usb.follow_hardware !== false;
     document.getElementById("toggle-usb-auto-audition").checked = !!state.usb.auto_audition;
 
     const hwSlotSel = document.getElementById("usb-hw-slot-select");
@@ -325,11 +359,14 @@ function renderSidebar() {
   list.innerHTML = "";
   for (const p of filtered) {
     const isChecked = state.selectedIds.has(p.id);
+    const isLiveMirror = p.id === "hw-live-mirror";
     const card = document.createElement("div");
-    card.className = `preset-card ${p.id === state.activePresetId ? "active" : ""} ${state.selectMode && isChecked ? "bulk-selected" : ""}`;
+    card.className = `preset-card ${p.id === state.activePresetId ? "active" : ""} ${isLiveMirror ? "preset-card-live" : ""} ${state.selectMode && isChecked ? "bulk-selected" : ""}`;
     const ampM = getModelDef("amp", p.data.blocks.amp?.model);
     const cabM = getModelDef("cab", p.data.blocks.cab?.model);
-    const metaLine = [p.artist, p.song].filter(Boolean).join(" — ") || p.song_set || "Custom Patch";
+    const metaLine = isLiveMirror
+      ? "GE200 Live Mirror • Click Pull to save"
+      : [p.artist, p.song].filter(Boolean).join(" — ") || p.song_set || "Custom Patch";
     const ampText = p.data.blocks.amp?.enabled ? ampM?.code || "AMP" : "AMP OFF";
     const cabText = p.data.blocks.cab?.enabled ? cabM?.code || "CAB" : "CAB OFF";
 
@@ -338,7 +375,7 @@ function renderSidebar() {
         ${state.selectMode ? `<input type="checkbox" class="preset-select-cb" ${isChecked ? "checked" : ""} />` : ""}
         <span class="preset-slot-badge">P${String(p.slot).padStart(3, "0")}</span>
         <span class="preset-card-name">${escapeHtml(p.data.name)}</span>
-        <span class="section-badge">${escapeHtml(p.section || "Full")}</span>
+        <span class="section-badge ${isLiveMirror ? "badge-live" : ""}">${escapeHtml(isLiveMirror ? "LIVE" : p.section || "Full")}</span>
         ${!state.selectMode ? `<button class="preset-card-del" title="Delete preset">✕</button>` : ""}
       </div>
       <div class="preset-card-meta">${escapeHtml(metaLine)}</div>
@@ -727,6 +764,7 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
 
   svgWrap.addEventListener("pointerdown", (e) => {
     dragging = true;
+    isDraggingKnob = true;
     startY = e.clientY;
     startVal = val;
     svgWrap.setPointerCapture(e.pointerId);
@@ -745,11 +783,21 @@ function createRotaryKnob(preset, blockKey, accentColor, param, initialVal) {
     }
   });
 
-  svgWrap.addEventListener("pointerup", () => {
+  const endDrag = () => {
     if (!dragging) return;
     dragging = false;
+    isDraggingKnob = false;
     writeParamValue(preset, blockKey, param, val, true);
-  });
+    if (pendingServerState && pendingServerState.reason !== "preset_updated") {
+      const queued = pendingServerState;
+      pendingServerState = null;
+      applyServerState(queued);
+    } else {
+      pendingServerState = null;
+    }
+  };
+  svgWrap.addEventListener("pointerup", endDrag);
+  svgWrap.addEventListener("pointercancel", endDrag);
 
   svgWrap.addEventListener("wheel", (e) => {
     e.preventDefault();
@@ -1106,6 +1154,11 @@ function wireEvents() {
   document.getElementById("toggle-usb-live-sync").onchange = async (e) => {
     await api("/api/usb/live-sync", { method: "POST", body: { enabled: e.target.checked } });
     toast(`Live Edits to GE200: ${e.target.checked ? "ON" : "OFF"}`);
+  };
+
+  document.getElementById("toggle-usb-follow").onchange = async (e) => {
+    await api("/api/usb/live-sync", { method: "POST", body: { follow_hardware: e.target.checked } });
+    toast(`Follow GE200 (HW → UI): ${e.target.checked ? "ON" : "OFF"}`);
   };
 
   document.getElementById("toggle-usb-auto-audition").onchange = async (e) => {

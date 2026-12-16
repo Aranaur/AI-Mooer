@@ -62,11 +62,85 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
     file_adapter = FileDeviceAdapter(export_path)
     ws_manager = ConnectionManager()
     loop_holder: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
+    debounce_tasks: dict[str, asyncio.Task[Any] | None] = {"slot_follow": None, "disk_flush": None}
+
+    async def _schedule_disk_flush(delay: float = 0.45) -> None:
+        prev = debounce_tasks.get("disk_flush")
+        if prev and not prev.done():
+            prev.cancel()
+
+        async def _flush() -> None:
+            try:
+                await asyncio.sleep(delay)
+                store.flush_to_disk()
+            except asyncio.CancelledError:
+                pass
+
+        debounce_tasks["disk_flush"] = asyncio.create_task(_flush())
+
+    async def _handle_hardware_event_async(evt_name: str, evt_data: dict[str, Any]) -> None:
+        if evt_name == "hw_live_edit" and usb_adapter.follow_hardware:
+            slot = evt_data.get("slot")
+            preset = evt_data.get("preset")
+            if slot and isinstance(preset, dict):
+                rec, mode = store.sync_live_hardware_preset(
+                    int(slot),
+                    preset,
+                    persist=False,
+                    preferred_preset_id=usb_adapter.pushed_preset_id,
+                )
+                await _schedule_disk_flush(0.45)
+                await _broadcast_state(
+                    "hw_live_edit",
+                    {
+                        "slot": int(slot),
+                        "block": evt_data.get("block"),
+                        "preset_id": rec.id,
+                        "mode": mode,
+                    },
+                )
+                return
+
+        if evt_name in ("hw_slot_changed", "hw_preset_received") and usb_adapter.follow_hardware and evt_data.get("user_action"):
+            # Debounce rapid physical VALUE wheel spinning (200ms settle window)
+            prev = debounce_tasks.get("slot_follow")
+            if prev and not prev.done():
+                prev.cancel()
+
+            async def _apply_slot_follow() -> None:
+                try:
+                    await asyncio.sleep(0.20)
+                    slot = usb_adapter.hw_active_slot
+                    hw_data = usb_adapter.hw_active_preset or (
+                        usb_adapter.hw_presets_cache.get(slot) if slot else None
+                    )
+                    if slot and isinstance(hw_data, dict):
+                        rec, mode = store.sync_live_hardware_preset(int(slot), hw_data, persist=True)
+                        await _broadcast_state(
+                            "hw_slot_followed",
+                            {
+                                "slot": int(slot),
+                                "name": rec.data.name,
+                                "preset_id": rec.id,
+                                "mode": mode,
+                            },
+                        )
+                except asyncio.CancelledError:
+                    pass
+
+            debounce_tasks["slot_follow"] = asyncio.create_task(_apply_slot_follow())
+            # Also broadcast lightweight status immediately so the HW badge updates without delay
+            await _broadcast_state(evt_name, {"slot": evt_data.get("slot"), "name": evt_data.get("name", "")})
+            return
+
+        # Strip large raw preset payload from generic WS metadata
+        meta = {k: v for k, v in evt_data.items() if k != "preset"}
+        await _broadcast_state(evt_name, meta)
 
     def _on_hardware_event(evt_name: str, evt_data: dict[str, Any]) -> None:
         loop = loop_holder.get("loop")
         if loop and loop.is_running():
-            asyncio.run_coroutine_threadsafe(_broadcast_state(evt_name, evt_data), loop)
+            asyncio.run_coroutine_threadsafe(_handle_hardware_event_async(evt_name, evt_data), loop)
 
     usb_adapter = UsbHidDeviceAdapter(fallback=file_adapter, on_hardware_event=_on_hardware_event)
 
@@ -75,6 +149,10 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         loop_holder["loop"] = asyncio.get_running_loop()
         usb_adapter.start_monitor()
         yield
+        for task in debounce_tasks.values():
+            if task and not task.done():
+                task.cancel()
+        store.flush_to_disk()
         usb_adapter.shutdown()
 
     app = FastAPI(title="AI-Mooer GE200 Studio", version="0.2.0", lifespan=lifespan)
@@ -116,6 +194,7 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
             return False
         data = rec.data.model_dump()
         try:
+            usb_adapter.pushed_preset_id = rec.id
             if patch and isinstance(patch.get("data"), dict):
                 pdata = patch["data"]
                 keys = set(pdata.keys())
@@ -195,6 +274,7 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         ctx = store.get_active_rig_context()
         ctx["usb_connected"] = usb_adapter.is_connected
         ctx["usb_live_sync"] = usb_adapter.live_sync
+        ctx["usb_follow_hardware"] = usb_adapter.follow_hardware
         ctx["hw_active_slot"] = usb_adapter.hw_active_slot
         return ctx
 
@@ -224,13 +304,28 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/usb/live-sync")
     async def api_usb_live_sync(body: dict[str, Any]) -> dict[str, Any]:
+        was_following = usb_adapter.follow_hardware
         if "enabled" in body:
             usb_adapter.live_sync = bool(body["enabled"])
         if "auto_audition" in body:
             usb_adapter.auto_audition = bool(body["auto_audition"])
+        if "follow_hardware" in body:
+            usb_adapter.follow_hardware = bool(body["follow_hardware"])
+        # When user explicitly turns Follow GE200 ON while connected, mirror current pedal slot right away
+        if usb_adapter.follow_hardware and not was_following and usb_adapter.is_connected:
+            slot = usb_adapter.hw_active_slot
+            hw_data = usb_adapter.hw_active_preset or (
+                usb_adapter.hw_presets_cache.get(slot) if slot else None
+            )
+            if slot and isinstance(hw_data, dict):
+                store.sync_live_hardware_preset(int(slot), hw_data, persist=True)
         await _broadcast_state(
             "usb_live_sync_toggled",
-            {"live_sync": usb_adapter.live_sync, "auto_audition": usb_adapter.auto_audition},
+            {
+                "live_sync": usb_adapter.live_sync,
+                "auto_audition": usb_adapter.auto_audition,
+                "follow_hardware": usb_adapter.follow_hardware,
+            },
         )
         return usb_adapter.usb_details()
 
@@ -267,6 +362,7 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Preset not found")
         full_push = bool((body or {}).get("full_push", True))
         try:
+            usb_adapter.pushed_preset_id = rec.id
             await asyncio.to_thread(usb_adapter.sync_preset_live, rec.data.model_dump(), full_push)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))

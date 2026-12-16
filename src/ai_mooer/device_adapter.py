@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable
 
+from .catalog import BLOCK_BY_ID
 from .mo_codec import decode_mo, encode_mo, format_mooer_filename
 from .models import DeviceStatus, PresetRecord
 from .usb_protocol import (
@@ -117,6 +118,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         self._want_connected = False
         self._live_sync = True
         self._auto_audition = False
+        self._follow_hardware = True
         self._firmware = "V2.0.3"
         self._serial = ""
         self._last_error = ""
@@ -130,6 +132,11 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         self._caffeinate_proc: subprocess.Popen | None = None
         self._win_keep_awake = False
         self._parser = StreamFrameParser()
+        self._last_tx_mono: float = 0.0
+        self._last_select_slot_mono: float = 0.0
+        self._pending_host_select_slot: int | None = None
+        self._initial_sync_done: bool = False
+        self.pushed_preset_id: str | None = None
 
         # Cached state pulled from hardware
         self.hw_active_slot: int | None = None
@@ -208,6 +215,21 @@ class UsbHidDeviceAdapter(DeviceAdapter):
     def auto_audition(self, val: bool) -> None:
         self._auto_audition = bool(val)
 
+    @property
+    def follow_hardware(self) -> bool:
+        return self._follow_hardware
+
+    @follow_hardware.setter
+    def follow_hardware(self, val: bool) -> None:
+        self._follow_hardware = bool(val)
+
+    def update_hw_active_cache(self, preset_data: dict[str, Any], preset_id: str | None = None) -> None:
+        """Keep cached live RAM preset aligned with edits pushed from Studio UI."""
+        with self._lock:
+            self.hw_active_preset = copy.deepcopy(preset_data)
+            if preset_id is not None:
+                self.pushed_preset_id = preset_id
+
     def status(self) -> DeviceStatus:
         detected = self.probe_usb_devices()
         if self.is_connected:
@@ -257,6 +279,7 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             ),
             "live_sync": self._live_sync,
             "auto_audition": self._auto_audition,
+            "follow_hardware": self._follow_hardware,
             "firmware": self._firmware,
             "serial": self._serial,
             "hw_active_slot": self.hw_active_slot,
@@ -362,6 +385,11 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             self._want_connected = True
             self._last_error = ""
             self._parser = StreamFrameParser()
+            self._last_tx_mono = 0.0
+            self._last_select_slot_mono = 0.0
+            self._pending_host_select_slot = None
+            self._initial_sync_done = False
+            self.pushed_preset_id = None
             self.hw_active_slot = None
             self.hw_active_preset = None
             self.hw_presets_cache.clear()
@@ -600,6 +628,15 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         elif op == CMD_ACTIVE_SLOT and len(frame.payload) >= 1:
             slot = int(frame.payload[0]) + 1
             if 1 <= slot <= 200:
+                prev_slot = self.hw_active_slot
+                is_host_select = (
+                    self._pending_host_select_slot == slot
+                    and (time.monotonic() - self._last_select_slot_mono) < 1.5
+                )
+                user_action = (prev_slot is not None or self._initial_sync_done) and not is_host_select
+                if is_host_select:
+                    self._pending_host_select_slot = None
+                self.pushed_preset_id = None
                 self.hw_active_slot = slot
                 self._slot_rx_event.set()
                 if slot in self.hw_presets_cache:
@@ -611,10 +648,24 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                 name = self.hw_preset_names.get(slot, "")
                 self._log_rx(f"0xA6 active_slot=P{slot:03d} ({name})")
                 if self.on_hardware_event:
-                    self.on_hardware_event("hw_slot_changed", {"slot": slot, "name": name})
+                    self.on_hardware_event(
+                        "hw_slot_changed",
+                        {
+                            "slot": slot,
+                            "name": name,
+                            "user_action": user_action,
+                            "preset": copy.deepcopy(self.hw_active_preset) if self.hw_active_preset else None,
+                        },
+                    )
         elif op == CMD_CURRENT_PRESET and len(frame.payload) >= 512:
             try:
                 decoded = decode_rx_preset_512(frame.payload)
+                was_ready = self._initial_sync_done
+                self._initial_sync_done = True
+                is_host_select = (
+                    self._pending_host_select_slot == self.hw_active_slot
+                    and (time.monotonic() - self._last_select_slot_mono) < 1.5
+                )
                 self._log_rx(f"0x86 current_preset={decoded['name']!r} (slot={self.hw_active_slot})")
                 self.hw_active_preset = decoded
                 if self.hw_active_slot and self.hw_active_slot not in self.hw_presets_cache:
@@ -622,7 +673,15 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                     self.hw_preset_names[self.hw_active_slot] = decoded["name"]
                 self._preset_rx_event.set()
                 if self.on_hardware_event:
-                    self.on_hardware_event("hw_preset_received", {"slot": self.hw_active_slot, "name": decoded["name"]})
+                    self.on_hardware_event(
+                        "hw_preset_received",
+                        {
+                            "slot": self.hw_active_slot,
+                            "name": decoded["name"],
+                            "user_action": was_ready and not is_host_select,
+                            "preset": copy.deepcopy(decoded),
+                        },
+                    )
             except Exception as exc:
                 log.warning("Failed to decode RX 0x86 preset: %s", exc)
         elif op == CMD_IR_NAMES and len(frame.payload) >= 10:
@@ -636,8 +695,26 @@ class UsbHidDeviceAdapter(DeviceAdapter):
                 log.warning("Failed to decode RX 0x85 IR names: %s", exc)
         elif op in OPCODE_TO_BLOCK or op == CMD_MODULE_ONOFF:
             if self.hw_active_preset is not None:
-                apply_rx_block_update(self.hw_active_preset, op, frame.payload)
-                self._log_rx(f"0x{op:02x} live_edit")
+                # Ignore firmware TX echoes (e.g. GE200 auto-linked CAB 0x94 after Studio sends AMP 0x93)
+                if (time.monotonic() - self._last_tx_mono) < 0.30:
+                    self._log_rx(f"0x{op:02x} tx_echo_ignored")
+                    return
+                before = copy.deepcopy(self.hw_active_preset)
+                changed = apply_rx_block_update(self.hw_active_preset, op, frame.payload)
+                block_key = OPCODE_TO_BLOCK.get(op)
+                if block_key is None and op == CMD_MODULE_ONOFF and len(frame.payload) >= 1:
+                    bdef = BLOCK_BY_ID.get(int(frame.payload[0]))
+                    block_key = bdef.key if bdef else None
+                self._log_rx(f"0x{op:02x} hw_edit:{block_key or '?'}")
+                if changed and self.hw_active_preset != before and self.on_hardware_event:
+                    self.on_hardware_event(
+                        "hw_live_edit",
+                        {
+                            "slot": self.hw_active_slot,
+                            "block": block_key,
+                            "preset": copy.deepcopy(self.hw_active_preset),
+                        },
+                    )
         elif op == CMD_SAVE_PRESET and len(frame.payload) >= 1:
             self._log_rx(f"0xA8 save_ack ({len(frame.payload)}B)")
         elif op == CMD_PRESET_LIST and len(frame.payload) >= 2:
@@ -689,6 +766,9 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             raise RuntimeError("GE200 USB is not connected")
         slot = max(1, min(200, int(slot_1_to_200)))
         self._preset_rx_event.clear()
+        self._pending_host_select_slot = slot
+        self._last_select_slot_mono = time.monotonic()
+        self.pushed_preset_id = None
         self._send_frame(cmd_select_preset(slot))
         self.hw_active_slot = slot
         got_live = self._preset_rx_event.wait(timeout=0.7)
@@ -700,31 +780,37 @@ class UsbHidDeviceAdapter(DeviceAdapter):
         """Send a single-packet RAM-only live update for one block (`0x90..0x99`)."""
         if not self.is_connected:
             return
+        self._last_tx_mono = time.monotonic()
         self._send_frame(cmd_set_block_live(preset_data, block_key))
+        self.update_hw_active_cache(preset_data)
 
     def sync_module_toggle_live(self, block_key: str, enabled: bool) -> None:
         """Send a single-packet live module ON/OFF toggle (`0x82`)."""
         if not self.is_connected:
             return
+        self._last_tx_mono = time.monotonic()
         self._send_frame(cmd_set_module_onoff(block_key, enabled))
 
     def sync_preset_vol_live(self, vol: int) -> None:
         """Send live preset volume (`0x89`)."""
         if not self.is_connected:
             return
+        self._last_tx_mono = time.monotonic()
         self._send_frame(cmd_set_preset_vol(vol))
 
     def sync_preset_live(self, preset_data: dict[str, Any], full_push: bool = False) -> None:
         """Push preset to GE200 live sound engine.
 
-        When full_push=False (default safe audition), sends RAM-only block/vol/CTRL packets
+        When full_push=False (default safe audition), sends RAM-only block/CTRL packets
         without touching GE200 flash memory.
         When full_push=True, sends atomic 512-byte 0x83 preset payload.
         """
         if not self.is_connected:
             raise RuntimeError("GE200 USB is not connected")
+        self._last_tx_mono = time.monotonic()
         if full_push:
             self._send_frame(cmd_push_full_preset(preset_data), inter_chunk_delay=0.005)
+            self.update_hw_active_cache(preset_data)
             return
 
         # Safe RAM-only full sync (all 9 blocks + CTRL; note: 0x89 is NOT preset_vol, use full_push=True for vol/chain)
@@ -732,12 +818,16 @@ class UsbHidDeviceAdapter(DeviceAdapter):
             self._send_frame(cmd_set_block_live(preset_data, key))
             time.sleep(0.01)
         self._send_frame(cmd_set_ctrl_live(preset_data))
+        self.update_hw_active_cache(preset_data)
 
     def save_preset_to_hardware(self, preset: PresetRecord, slot_override: int | None = None) -> dict[str, Any]:
         """Explicitly upload full 512-byte preset and commit it to GE200 flash slot 1..200."""
         if not self.is_connected:
             raise RuntimeError("GE200 USB is not connected")
         target_slot = max(1, min(200, int(slot_override if slot_override is not None else preset.slot)))
+        self._last_tx_mono = time.monotonic()
+        self._pending_host_select_slot = target_slot
+        self._last_select_slot_mono = time.monotonic()
         # 1. Select target slot on hardware
         self._send_frame(cmd_select_preset(target_slot))
         time.sleep(0.08)
