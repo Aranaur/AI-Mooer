@@ -20,6 +20,7 @@ Modern dark studio UI, verified **Mooer GE200 (V2.0.3 / V2.0.4)** `.mo` binary c
   - Smart Preset Library with search, tags, bulk select/delete, AI engineering notes, A/B compare, drag-and-drop `.mo` import & auto-export
   - **Guitar Profiles**, **Output Profiles** (Headphones / Monitors / FRFR / Amp FX Return with CAB OFF), **10-Slot User AMP Registry**, and **10-Slot User IR Registry**
 - **Antigravity MCP Integration**: Ask Antigravity for any song/artist tone or live tweak — it researches the real rig, checks your guitar/output/User AMP/User IR setup (`get_rig_context`), inspects free slots on your pedal (`list_hw_presets`), updates the open Studio UI **and your live GE200 over USB** in real time, and exports a ready-to-import `.mo` file.
+- **Built-in Local CLI AI Chat (`Claude` & `Antigravity`, Personal Local Use)**: Collapsible right-hand **AI Chat** panel (`Cmd/Ctrl+K`, docked 3rd column on wide screens, overlay drawer on narrower screens) that spawns your own unmodified, already-installed official `claude` (Claude Code) or `agy` (Google Antigravity CLI, for Gemini 4 models) in headless `stream-json` mode connected to `ai-mooer-mcp`. No tokens, cookies, or API keys are stored. Each CLI runs in an isolated gitignored workspace (`data/ai_runtime/`) with shell/file tools and `save_to_ge200_slot` disabled (flash saves always stay manual). Chat history persists in `data/chats.json` with native session resume and automatic transcript handoff when switching between Claude and Antigravity.
 
 ## Quick Start
 
@@ -67,7 +68,14 @@ Copy `.agents/plugins/ai-mooer/mcp_config.example.json` to `.agents/plugins/ai-m
 
 *(If you also want `ai-mooer-ge200` available globally in every Antigravity workspace, add the same block to `~/.gemini/config/mcp_config.json`.)*
 
-### 3. Run Tests
+### 3. Optional: In-Browser AI Chat via Local CLIs *(personal local use)*
+Install and sign in once to the official CLI(s) you already use:
+- **Claude Code:** `claude` (run `/login` inside `claude`)
+- **Antigravity CLI (Gemini 4 Neon / Carbon / Hydrogen):** `agy` (run `agy` once to sign in with Google)
+
+AI-Mooer auto-detects both binaries on macOS, Linux, and Windows (or set `AI_MOOER_CLAUDE_BIN` / `AI_MOOER_AGY_BIN` for custom paths). Click **AI Chat** in the top bar (or press `Cmd/Ctrl+K`) to open the drawer.
+
+### 4. Run Tests
 ```bash
 uv run pytest
 ```

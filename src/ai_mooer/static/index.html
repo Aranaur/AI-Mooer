@@ -11,19 +11,24 @@
     <!-- Top Studio Header -->
     <header class="topbar">
       <div class="brand-group">
+        <button id="btn-sidebar-toggle" type="button" class="btn btn-icon sidebar-toggle-btn" title="Toggle Preset Library" aria-label="Toggle Preset Library" aria-expanded="true">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3" />
+            <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.3" />
+          </svg>
+        </button>
         <div class="brand-logo">
           <span class="brand-mark">GE</span>
           <div class="brand-text">
             <h1>AI-MOOER <span id="fw-badge" class="badge-fw">GE200 V2.0.3</span></h1>
-            <p class="subtitle">AI Tone Studio &amp; Signal Workbench</p>
           </div>
         </div>
         <div class="status-pills">
-          <span id="ws-status" class="status-pill status-connecting" title="Live sync with Antigravity MCP">
-            <span class="dot"></span> Connecting…
+          <span id="ws-status" class="status-pill status-connecting" title="Live sync with Studio server">
+            <span class="dot"></span> Sync…
           </span>
           <button id="btn-usb-toggle" class="status-pill status-usb-btn" title="Connect directly to Mooer GE200 over USB HID (quit Mooer Studio first)">
-            <span class="dot"></span> <span id="usb-btn-text">Connect USB</span>
+            <span class="dot"></span> <span id="usb-btn-text">USB</span>
           </button>
         </div>
       </div>
@@ -38,31 +43,24 @@
           <select id="active-output-select"></select>
         </label>
         <button id="btn-rig-modal" class="btn btn-ghost" title="Manage Guitar Profiles, Output Profiles, 10 User AMP Slots & 10 User IR Slots">
-          Rig, AMPs &amp; IRs
+          Rig
         </button>
       </div>
 
       <div class="topbar-actions">
-        <div class="btn-group">
-          <button id="btn-undo" class="btn btn-icon" title="Undo (Ctrl+Z)" disabled>↶ <span id="undo-count">0</span></button>
-          <button id="btn-redo" class="btn btn-icon" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" disabled>↷ <span id="redo-count">0</span></button>
-        </div>
-        <div class="ab-group" title="A/B Tone Comparison">
-          <button id="btn-ab-save-a" class="btn btn-ab" title="Store current tone to A">Save A</button>
-          <button id="btn-ab-load-a" class="btn btn-ab-slot" disabled>A</button>
-          <button id="btn-ab-load-b" class="btn btn-ab-slot" disabled>B</button>
-          <button id="btn-ab-save-b" class="btn btn-ab" title="Store current tone to B">Save B</button>
-        </div>
-        <button id="btn-import-mo" class="btn btn-secondary">Import .mo</button>
+        <button id="btn-import-mo" class="btn btn-secondary" title="Import .mo preset files">Import</button>
         <input id="file-import-mo" type="file" accept=".mo" multiple hidden />
-        <button id="btn-export-mo" class="btn btn-primary">Export .mo</button>
+        <button id="btn-export-mo" class="btn btn-primary" title="Export active preset as .mo">Export</button>
+        <button id="btn-ai-chat-toggle" class="btn btn-ai-chat" title="Toggle AI Tone Chat (Cmd/Ctrl+K)" aria-expanded="false">
+          <span class="ai-chat-dot"></span> AI Chat
+        </button>
       </div>
     </header>
 
     <!-- Main 2-Column Studio Body -->
     <div class="workspace">
       <!-- Left Sidebar: Smart Preset Library -->
-      <aside class="sidebar">
+      <aside id="preset-sidebar" class="sidebar">
         <div class="sidebar-header">
           <h2>Preset Library</h2>
           <div class="sidebar-head-actions">
@@ -83,12 +81,10 @@
           <input id="library-search" type="search" placeholder="Search song, artist, amp, tag…" />
         </div>
 
-        <div id="tag-filter-bar" class="tag-filter-bar"></div>
-
         <div id="preset-list" class="preset-list"></div>
 
-        <div id="mo-dropzone" class="dropzone">
-          Drop <code>.mo</code> files here to import
+        <div id="sidebar-drop-overlay" class="sidebar-drop-overlay hidden" aria-hidden="true">
+          <span>Drop <code>.mo</code> files to import</span>
         </div>
       </aside>
 
@@ -148,6 +144,19 @@
             </div>
           </div>
 
+          <div class="patch-history-ab">
+            <div class="btn-group">
+              <button id="btn-undo" class="btn btn-icon" title="Undo (Ctrl+Z)" disabled>↶ <span id="undo-count">0</span></button>
+              <button id="btn-redo" class="btn btn-icon" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" disabled>↷ <span id="redo-count">0</span></button>
+            </div>
+            <div class="ab-group" title="A/B Tone Comparison">
+              <button id="btn-ab-save-a" class="btn btn-ab" title="Store current tone to A">Save A</button>
+              <button id="btn-ab-load-a" class="btn btn-ab-slot" disabled>A</button>
+              <button id="btn-ab-load-b" class="btn btn-ab-slot" disabled>B</button>
+              <button id="btn-ab-save-b" class="btn btn-ab" title="Store current tone to B">Save B</button>
+            </div>
+          </div>
+
           <div class="patch-globals">
             <div class="global-control">
               <span class="gc-label">PATCH VOL</span>
@@ -174,7 +183,7 @@
           <div class="section-head">
             <div class="section-title-row">
               <h3>Signal Chain</h3>
-              <span class="hint">Drag blocks to reorder • Click LED to bypass • Click tile to edit</span>
+              <span class="hint-badge" title="Drag blocks to reorder • Click LED to bypass • Click tile to edit" aria-label="Drag blocks to reorder, click LED to bypass, click tile to edit">ⓘ</span>
             </div>
             <div id="cab-output-warning" class="output-banner hidden">
               Output profile has CAB SIM OFF (Guitar Amp FX Return)
@@ -210,14 +219,8 @@
                 </div>
               </div>
             </div>
+            <span id="model-character" class="model-character-inline"></span>
             <div id="editor-extra-actions" class="editor-extra-actions"></div>
-          </div>
-
-          <div id="editor-model-info" class="model-info-bar">
-            <span id="model-prototype" class="model-prototype"></span>
-            <span class="sep">•</span>
-            <span id="model-character" class="model-character"></span>
-            <div id="model-tags" class="model-tags"></div>
           </div>
 
           <!-- Interactive EQ Curve (shown only when EQ block is selected) -->
@@ -231,15 +234,19 @@
 
         <!-- Bottom Grid: Performance (CTRL/EXP) + AI Tone Notes & Metadata -->
         <div class="bottom-grid">
-          <section class="card perf-card">
+          <section id="card-perf" class="card perf-card">
             <div class="section-head">
-              <h3>Performance: CTRL / TAP &amp; EXP</h3>
+              <button type="button" class="card-collapse-btn" data-collapse-target="perf" aria-expanded="true">
+                <span class="collapse-caret" aria-hidden="true">▾</span>
+                <h3>Performance: CTRL / TAP &amp; EXP</h3>
+              </button>
               <div class="segmented" id="ctrl-mode-toggle">
                 <button data-mode="ctrl" class="seg-btn active">CTRL Mode</button>
                 <button data-mode="tap" class="seg-btn">TAP Tempo</button>
               </div>
             </div>
 
+            <div class="card-collapse-body">
             <div class="perf-subblock">
               <div class="sub-label">CTRL Footswitch Toggles</div>
               <div id="ctrl-targets-grid" class="ctrl-targets-grid"></div>
@@ -268,14 +275,18 @@
                 </select>
               </div>
             </div>
+            </div>
           </section>
 
-          <section class="card ai-notes-card">
+          <section id="card-notes" class="card ai-notes-card">
             <div class="section-head">
-              <h3>Song Metadata &amp; AI Tone Notes</h3>
-              <span class="mcp-chip">Antigravity MCP Synced</span>
+              <button type="button" class="card-collapse-btn" data-collapse-target="notes" aria-expanded="true">
+                <span class="collapse-caret" aria-hidden="true">▾</span>
+                <h3>Song Metadata &amp; AI Tone Notes</h3>
+              </button>
             </div>
 
+            <div class="card-collapse-body">
             <div class="meta-grid">
               <label>
                 <span>Artist</span>
@@ -309,16 +320,68 @@
 
             <label class="meta-full">
               <span>AI Engineering Notes</span>
-              <textarea id="meta-ai-notes" rows="4" placeholder="Ask Antigravity IDE for any song tone — its rig research, block choices, and CTRL/EXP tips appear here live."></textarea>
+              <textarea id="meta-ai-notes" rows="4" placeholder="Ask AI Chat for any song tone — its rig research, block choices, and CTRL/EXP tips appear here live."></textarea>
             </label>
 
             <div id="rig-sources-wrap" class="rig-sources hidden">
               <span class="sub-label">Researched Rig References</span>
               <div id="rig-sources-list" class="rig-sources-list"></div>
             </div>
+            </div>
           </section>
         </div>
       </main>
+
+      <!-- Collapsible Local CLI AI Chat Panel -->
+      <div id="chat-drawer-backdrop" class="chat-drawer-backdrop hidden" aria-hidden="true"></div>
+      <aside id="ai-chat-panel" class="ai-chat-panel hidden" aria-label="AI Tone Chat">
+        <div class="chat-header">
+          <div class="chat-header-title">
+            <span class="ai-chat-dot"></span>
+            <h2>AI Tone Chat</h2>
+            <span class="chat-badge-local">CLI</span>
+          </div>
+          <button id="btn-chat-close" type="button" class="btn btn-icon" title="Close AI Chat (Esc)">✕</button>
+        </div>
+
+        <div class="chat-toolbar">
+          <div class="chat-session-row">
+            <select id="chat-session-select" name="chat_session" class="chat-session-select" aria-label="Chat session"></select>
+            <button id="btn-chat-new" type="button" class="btn btn-xs btn-secondary" title="Start a new chat">+ New</button>
+            <button id="btn-chat-delete" type="button" class="btn btn-xs btn-ghost chat-del-btn" title="Delete current chat" disabled>✕</button>
+          </div>
+          <div class="chat-provider-row">
+            <div class="chat-provider-group" role="group" aria-label="AI CLI provider">
+              <button type="button" class="chat-provider-btn active" data-provider="claude">
+                <span class="cli-dot"></span> Claude
+              </button>
+              <button type="button" class="chat-provider-btn" data-provider="antigravity">
+                <span class="cli-dot"></span> Antigravity
+              </button>
+            </div>
+            <select id="chat-model-select" name="chat_model" class="chat-model-select" aria-label="AI model"></select>
+          </div>
+          <div id="chat-provider-hint" class="chat-provider-hint hidden"></div>
+        </div>
+
+        <div id="chat-messages" class="chat-messages" role="log" aria-live="polite"></div>
+
+        <form id="chat-form" class="chat-composer">
+          <textarea
+            id="chat-input"
+            name="chat_message"
+            rows="2"
+            placeholder="Ask for a song tone or tweak… (Enter to send, Shift+Enter for newline)"
+          ></textarea>
+          <div class="chat-composer-footer">
+            <span class="chat-composer-note">Local CLI • Flash saves stay manual</span>
+            <div class="chat-composer-actions">
+              <button id="btn-chat-stop" type="button" class="btn btn-xs btn-danger hidden">Stop</button>
+              <button id="btn-chat-send" type="submit" class="btn btn-xs btn-primary">Send</button>
+            </div>
+          </div>
+        </form>
+      </aside>
     </div>
   </div>
 

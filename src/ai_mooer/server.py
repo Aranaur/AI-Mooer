@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from .ai_chat import AiChatManager
 from .catalog import BLOCK_DEFS, export_catalog_dict, get_model, search_catalog
 from .device_adapter import FileDeviceAdapter, UsbHidDeviceAdapter
 from .mo_codec import MoFormatError, encode_mo, format_mooer_filename
@@ -158,12 +159,14 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
             asyncio.run_coroutine_threadsafe(_handle_hardware_event_async(evt_name, evt_data), loop)
 
     usb_adapter = UsbHidDeviceAdapter(fallback=file_adapter, on_hardware_event=_on_hardware_event)
+    chat_manager = AiChatManager(root)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         loop_holder["loop"] = asyncio.get_running_loop()
         usb_adapter.start_monitor()
         yield
+        await chat_manager.shutdown()
         for task in debounce_tasks.values():
             if task and not task.done():
                 task.cancel()
@@ -174,6 +177,7 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
     app.state.store = store
     app.state.file_adapter = file_adapter
     app.state.adapter = usb_adapter
+    app.state.chat_manager = chat_manager
     app.state.ws_manager = ws_manager
 
     static_dir = Path(__file__).resolve().parent / "static"
@@ -850,6 +854,95 @@ def create_app(root_dir: Path | None = None) -> FastAPI:
         file_adapter.set_export_dir(new_exp)
         await _broadcast_state("settings_updated")
         return saved.model_dump()
+
+    # ------------------------------------------------------------------
+    # Local CLI AI Chat (Claude Code / Antigravity CLI)
+    # ------------------------------------------------------------------
+    @app.get("/api/chat/status")
+    async def api_chat_status() -> dict[str, Any]:
+        return await chat_manager.status()
+
+    @app.get("/api/chat/sessions")
+    async def api_chat_list_sessions() -> list[dict[str, Any]]:
+        return chat_manager.store.list_sessions()
+
+    @app.post("/api/chat/sessions")
+    async def api_chat_create_session(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = body or {}
+        provider = str(data.get("provider") or "claude").strip().lower()
+        if provider not in chat_manager.providers:
+            raise HTTPException(status_code=400, detail=f"Unknown provider: {provider}")
+        model = str(data.get("model") or "default").strip() or "default"
+        title = str(data.get("title") or "New Chat").strip() or "New Chat"
+        return chat_manager.store.create_session(provider=provider, model=model, title=title)
+
+    @app.get("/api/chat/sessions/{session_id}")
+    async def api_chat_get_session(session_id: str) -> dict[str, Any]:
+        session = chat_manager.store.get_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        session["running"] = chat_manager.is_running(session_id)
+        return session
+
+    @app.delete("/api/chat/sessions/{session_id}")
+    async def api_chat_delete_session(session_id: str) -> dict[str, Any]:
+        await chat_manager.stop_session(session_id)
+        try:
+            chat_manager.store.delete_session(session_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        return {"ok": True}
+
+    @app.post("/api/chat/sessions/{session_id}/stop")
+    async def api_chat_stop_session(session_id: str) -> dict[str, Any]:
+        stopped = await chat_manager.stop_session(session_id)
+        return {"ok": True, "stopped": stopped}
+
+    @app.post("/api/chat/sessions/{session_id}/messages")
+    async def api_chat_send_message(session_id: str, body: dict[str, Any], request: Request) -> StreamingResponse:
+        content = str(body.get("content") or "").strip()
+        if not content:
+            raise HTTPException(status_code=400, detail="Message content is required")
+        provider = str(body.get("provider") or "claude").strip().lower()
+        if provider not in chat_manager.providers:
+            raise HTTPException(status_code=400, detail=f"Unknown provider: {provider}")
+        model = str(body.get("model") or "default").strip() or "default"
+        if chat_manager.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        if chat_manager.is_running(session_id):
+            raise HTTPException(status_code=409, detail="A response is already streaming in this chat")
+
+        host = request.url.hostname or ""
+        port = request.url.port
+        if host and host != "testserver" and port:
+            req_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+            studio_url = f"{request.url.scheme}://{req_host}:{port}"
+        else:
+            studio_url = chat_manager.default_studio_url()
+
+        async def _sse_gen():
+            try:
+                async for ev_name, payload in chat_manager.stream_message(
+                    session_id=session_id,
+                    user_text=content,
+                    provider_id=provider,
+                    model=model,
+                    studio_url=studio_url,
+                ):
+                    yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            except Exception as exc:
+                err_payload = {"error": str(exc), "raw_log": str(exc)}
+                yield f"event: error\ndata: {json.dumps(err_payload, ensure_ascii=False)}\n\n"
+
+        return StreamingResponse(
+            _sse_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/api/internal/reload")
     async def api_internal_reload(body: dict[str, Any] | None = None) -> dict[str, Any]:

@@ -1,5 +1,6 @@
 /* AI-Mooer GE200 Studio — Interactive Dark Studio Frontend (ESM, Zero-Build) */
 
+import { initChat } from "./chat.js";
 import {
   getGearVisual,
   renderCabStageConeSvg,
@@ -24,7 +25,6 @@ const state = {
   device: null,
   usb: null,
   searchQuery: "",
-  activeTag: "",
   selectMode: false,
   selectedIds: new Set(),
   dragSourceKey: null,
@@ -42,6 +42,7 @@ const state = {
 
 let ws = null;
 let patchDebounceTimer = null;
+let chatController = null;
 let pendingPatchNeedsUndo = false;
 let isDraggingKnob = false;
 let pendingServerState = null;
@@ -178,7 +179,8 @@ function connectWebSocket() {
 
   ws.onopen = () => {
     pill.className = "status-pill status-live";
-    pill.innerHTML = '<span class="dot"></span> Live Sync Ready';
+    pill.innerHTML = '<span class="dot"></span> Live';
+    pill.title = "Live Sync Ready — connected to Studio server";
   };
 
   ws.onmessage = (evt) => {
@@ -194,7 +196,8 @@ function connectWebSocket() {
 
   ws.onclose = () => {
     pill.className = "status-pill status-connecting";
-    pill.innerHTML = '<span class="dot"></span> Reconnecting…';
+    pill.innerHTML = '<span class="dot"></span> Offline';
+    pill.title = "Disconnected from Studio server — reconnecting…";
     setTimeout(connectWebSocket, 1800);
   };
 }
@@ -282,8 +285,8 @@ function renderTopbar() {
   if (state.usb?.connected) {
     usbBtn.className = "status-pill status-usb-btn usb-connected";
     const slotTag = state.usb.hw_active_slot ? ` P${String(state.usb.hw_active_slot).padStart(3, "0")}` : "";
-    usbText.textContent = `USB Live${slotTag} • Disconnect`;
-    usbBtn.title = state.device?.note || "Connected to GE200 via USB HID. Click to disconnect.";
+    usbText.textContent = slotTag ? `USB${slotTag}` : "USB Live";
+    usbBtn.title = state.device?.note || `Connected to GE200${slotTag} via USB HID. Click to disconnect.`;
     usbBar.classList.remove("hidden");
 
     const liveBadge = document.getElementById("usb-live-badge");
@@ -331,28 +334,28 @@ function renderTopbar() {
     syncAmpBtn?.classList.remove("hidden");
   } else if (state.usb?.needs_replug) {
     usbBtn.className = "status-pill status-usb-btn usb-replug";
-    usbText.textContent = "Reboot GE200 Power (Auto-Reconnects)";
+    usbText.textContent = "USB • Replug";
     usbBtn.title = state.usb.last_error || "GE200 HID endpoint froze during system sleep. Power-cycle GE200 (9V) — Studio reconnects automatically once it boots.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
     syncAmpBtn?.classList.add("hidden");
   } else if (state.usb?.reconnecting) {
     usbBtn.className = "status-pill status-usb-btn usb-detected";
-    usbText.textContent = "Reconnecting USB… (Cancel)";
+    usbText.textContent = "USB…";
     usbBtn.title = state.usb.last_error || "Waiting for GE200 after system wake or cable replug. Click to cancel.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
     syncAmpBtn?.classList.add("hidden");
   } else if (state.usb?.detected_devices?.length > 0) {
     usbBtn.className = "status-pill status-usb-btn usb-detected";
-    usbText.textContent = "GE200 Ready • Connect USB";
+    usbText.textContent = "Connect USB";
     usbBtn.title = state.device?.note || "GE200 detected! Quit Mooer Studio and click to connect live.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
     syncAmpBtn?.classList.add("hidden");
   } else {
     usbBtn.className = "status-pill status-usb-btn";
-    usbText.textContent = "Connect USB (.mo Bridge)";
+    usbText.textContent = "USB";
     usbBtn.title = state.device?.note || "Connect Mooer GE200 via USB or use .mo export.";
     usbBar.classList.add("hidden");
     syncIrBtn?.classList.add("hidden");
@@ -363,7 +366,6 @@ function renderTopbar() {
 function getFilteredPresets() {
   const q = state.searchQuery.trim().toLowerCase();
   return state.presets.filter((p) => {
-    if (state.activeTag && !(p.tags || []).includes(state.activeTag)) return false;
     if (!q) return true;
     const hay = [p.data.name, p.song, p.artist, p.section, p.song_set, p.ai_notes, ...(p.tags || [])]
       .join(" ")
@@ -388,31 +390,6 @@ function renderSidebar() {
   bulkBar.classList.toggle("hidden", !state.selectMode);
   bulkDelBtn.textContent = `Delete (${state.selectedIds.size})`;
   bulkDelBtn.disabled = state.selectedIds.size === 0;
-
-  // Tag filter pills
-  const tagCounts = new Map();
-  for (const p of state.presets) {
-    for (const t of p.tags || []) {
-      tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-    }
-  }
-  const tagBar = document.getElementById("tag-filter-bar");
-  const tags = Array.from(tagCounts.keys()).sort();
-  tagBar.innerHTML =
-    `<button class="tag-pill ${!state.activeTag ? "active" : ""}" data-tag="">All (${state.presets.length})</button>` +
-    tags
-      .map(
-        (t) =>
-          `<button class="tag-pill ${state.activeTag === t ? "active" : ""}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`
-      )
-      .join("");
-
-  tagBar.querySelectorAll(".tag-pill").forEach((btn) => {
-    btn.onclick = () => {
-      state.activeTag = btn.dataset.tag || "";
-      renderSidebar();
-    };
-  });
 
   // Filtered preset cards
   const filtered = getFilteredPresets();
@@ -834,11 +811,11 @@ function renderBlockEditor() {
       charText = ir.description || `Mic: ${ir.mic || "Custom"}`;
     }
   }
-  document.getElementById("model-prototype").textContent = protoText;
-  document.getElementById("model-character").textContent = charText;
-  document.getElementById("model-tags").innerHTML = (model?.tags || [])
-    .map((t) => `<span class="model-tag">${escapeHtml(t)}</span>`)
-    .join("");
+  const charEl = document.getElementById("model-character");
+  if (charEl) {
+    charEl.textContent = charText;
+    charEl.title = protoText && charText ? `${protoText} — ${charText}` : charText || protoText;
+  }
 
   // Extra block actions (e.g., Sync Delay to BPM)
   const extraWrap = document.getElementById("editor-extra-actions");
@@ -2149,8 +2126,14 @@ function wireEvents() {
         closeModelPicker();
         return;
       }
-      document.getElementById("rig-modal")?.classList.add("hidden");
-      document.getElementById("bank-modal")?.classList.add("hidden");
+      const rigModal = document.getElementById("rig-modal");
+      const bankModal = document.getElementById("bank-modal");
+      const hadModal = (rigModal && !rigModal.classList.contains("hidden")) || (bankModal && !bankModal.classList.contains("hidden"));
+      rigModal?.classList.add("hidden");
+      bankModal?.classList.add("hidden");
+      if (!hadModal && chatController?.isOpen()) {
+        chatController.setOpen(false);
+      }
       return;
     }
     const keyLower = e.key.toLowerCase();
@@ -2206,18 +2189,76 @@ function wireEvents() {
     toast(`Exported P${String(p.slot).padStart(3, "0")}-${p.data.name}.mo`);
   };
 
-  // Dropzone
-  const dz = document.getElementById("mo-dropzone");
-  dz.addEventListener("dragover", (e) => {
-    e.preventDefault();
-    dz.classList.add("drag-over");
+  // Collapsible Preset Library sidebar (persisted in localStorage)
+  const workspaceEl = document.querySelector(".workspace");
+  const sidebarToggleBtn = document.getElementById("btn-sidebar-toggle");
+  const applySidebarCollapsed = (collapsed) => {
+    workspaceEl?.classList.toggle("sidebar-collapsed", collapsed);
+    if (sidebarToggleBtn) {
+      sidebarToggleBtn.classList.toggle("is-collapsed", collapsed);
+      sidebarToggleBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      sidebarToggleBtn.title = collapsed ? "Show Preset Library" : "Hide Preset Library";
+    }
+    try {
+      localStorage.setItem("ai_mooer_sidebar_collapsed", collapsed ? "1" : "0");
+    } catch {}
+  };
+  applySidebarCollapsed(localStorage.getItem("ai_mooer_sidebar_collapsed") === "1");
+  if (sidebarToggleBtn) {
+    sidebarToggleBtn.onclick = () => {
+      applySidebarCollapsed(!workspaceEl?.classList.contains("sidebar-collapsed"));
+    };
+  }
+
+  // Collapsible bottom cards (Performance & Metadata/AI Notes)
+  const collapseMap = {
+    perf: { cardId: "card-perf", key: "ai_mooer_perf_collapsed" },
+    notes: { cardId: "card-notes", key: "ai_mooer_notes_collapsed" },
+  };
+  document.querySelectorAll(".card-collapse-btn").forEach((btn) => {
+    const cfg = collapseMap[btn.dataset.collapseTarget];
+    const card = cfg ? document.getElementById(cfg.cardId) : null;
+    if (!card) return;
+    const applyCollapsed = (collapsed) => {
+      card.classList.toggle("is-collapsed", collapsed);
+      btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      try {
+        localStorage.setItem(cfg.key, collapsed ? "1" : "0");
+      } catch {}
+    };
+    applyCollapsed(localStorage.getItem(cfg.key) === "1");
+    btn.onclick = () => applyCollapsed(!card.classList.contains("is-collapsed"));
   });
-  dz.addEventListener("dragleave", () => dz.classList.remove("drag-over"));
-  dz.addEventListener("drop", (e) => {
-    e.preventDefault();
-    dz.classList.remove("drag-over");
-    importMoFiles(e.dataTransfer.files);
-  });
+
+  // Whole-sidebar drag-and-drop overlay (only triggered when dragging external files)
+  const sidebarEl = document.getElementById("preset-sidebar");
+  const dropOverlay = document.getElementById("sidebar-drop-overlay");
+  if (sidebarEl && dropOverlay) {
+    let fileDragDepth = 0;
+    const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+    sidebarEl.addEventListener("dragenter", (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      fileDragDepth += 1;
+      dropOverlay.classList.remove("hidden");
+    });
+    sidebarEl.addEventListener("dragover", (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+    });
+    sidebarEl.addEventListener("dragleave", (e) => {
+      if (!isFileDrag(e)) return;
+      fileDragDepth = Math.max(0, fileDragDepth - 1);
+      if (fileDragDepth === 0) dropOverlay.classList.add("hidden");
+    });
+    sidebarEl.addEventListener("drop", (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault();
+      fileDragDepth = 0;
+      dropOverlay.classList.add("hidden");
+      if (e.dataTransfer?.files?.length) importMoFiles(e.dataTransfer.files);
+    });
+  }
 
   // Library search & new/dup/del
   document.getElementById("library-search").oninput = (e) => {
@@ -2414,6 +2455,7 @@ function escapeHtml(str) {
 // ---------------------------------------------------------------------------
 async function init() {
   wireEvents();
+  chatController = initChat({ api, toast });
   const [catalog, initialState] = await Promise.all([api("/api/catalog"), api("/api/state")]);
   state.catalog = catalog;
   applyServerState(initialState);
