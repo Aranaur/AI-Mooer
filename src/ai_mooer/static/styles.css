@@ -1241,6 +1241,10 @@ input:focus, select:focus, textarea:focus {
   box-shadow: none;
 }
 
+.cab-tube-btn.is-off.active .tube-off-mark {
+  color: var(--text-1);
+}
+
 .tube-off-mark {
   display: inline-flex;
   align-items: center;

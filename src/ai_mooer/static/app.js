@@ -1113,7 +1113,7 @@ function createCabInteractiveStage(preset, blk, visual) {
         .map(
           (tname, idx) => `
           <button type="button" class="cab-tube-btn ${idx === tubeIdx ? "active" : ""} ${idx === 0 ? "is-off" : ""}" data-tube="${idx}" title="Power Tube: ${escapeHtml(tname)}">
-            ${idx === 0 ? `<span class="tube-off-mark">OFF</span>` : renderTubeSvg(idx === tubeIdx)}
+            ${idx === 0 ? `<span class="tube-off-mark" aria-hidden="true"><svg viewBox="0 0 24 38" width="20" height="32"><circle cx="12" cy="19" r="7" fill="none" stroke="currentColor" stroke-width="1.5"/><line x1="7.1" y1="23.9" x2="16.9" y2="14.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></span>` : renderTubeSvg(idx === tubeIdx)}
             <span class="tube-name">${escapeHtml(tname)}</span>
           </button>`
         )
